@@ -10,5 +10,6 @@
     "print_timing_pdf": true,
     "sql_authentication": "sql",
     "sql_username": "benadmin",
-    "file_operation": "copy"
+    "file_operation": "copy",
+    "report_level": "detailed"
 }
