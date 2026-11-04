@@ -1,6 +1,6 @@
 """Access Fardan ERP sales orders and record production-sheet preparation."""
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import keyring
 import pyodbc
@@ -85,24 +85,34 @@ class ErpRepository:
                 )
             connection.commit()
 
-    def count_prepared_today(self):
-        """How many orders got their production sheet today (local calendar day).
+    def list_prepared_orders(self, days=30):
+        """Orders whose production sheet was prepared in the last `days` days, newest first.
 
-        production_sheet_prepared_at is written with SYSUTCDATETIME(), so local midnight is
-        converted to UTC before comparing.
+        production_sheet_prepared_at is stored in UTC (SYSUTCDATETIME()); it is returned as local
+        time (naive datetime) so the screen shows the clock the user sees.
         """
-        local_midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-        start_utc = local_midnight.astimezone(timezone.utc).replace(tzinfo=None)
+        since_utc = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
         with self._connect() as connection:
             cursor = connection.cursor()
             cursor.execute("""
-                SELECT COUNT(*)
-                FROM sales.orders
-                WHERE is_active = 1
-                  AND production_sheet_prepared = 1
-                  AND production_sheet_prepared_at >= ?
-            """, (start_utc,))
-            return int(cursor.fetchone()[0])
+                SELECT o.order_number, c.company_name,
+                       o.production_sheet_prepared_at AS prepared_at,
+                       (SELECT COUNT(*) FROM sales.order_details od
+                        WHERE od.order_id = o.order_id) AS item_count
+                FROM sales.orders o
+                INNER JOIN sales.companies c ON c.company_id = o.company_id
+                WHERE o.is_active = 1
+                  AND o.production_sheet_prepared = 1
+                  AND o.production_sheet_prepared_at >= ?
+                ORDER BY o.production_sheet_prepared_at DESC, o.order_id DESC
+            """, (since_utc,))
+            columns = [column[0] for column in cursor.description]
+            rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        for row in rows:
+            moment = row.get("prepared_at")
+            if isinstance(moment, datetime):
+                row["prepared_at"] = moment.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+        return rows
 
     @staticmethod
     def _has_serial_timestamp(cursor):

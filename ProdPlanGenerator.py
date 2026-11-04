@@ -17,6 +17,7 @@ import time
 import shutil
 import tempfile
 import html as html_lib
+from datetime import datetime
 
 import keyring
 
@@ -1046,25 +1047,16 @@ class IconTile(QWidget):
             QPointF(r.left() + r.width() * 0.44, r.top() + r.height() * 0.69),
             QPointF(r.left() + r.width() * 0.74, r.top() + r.height() * 0.34)]))
 
-    def _draw_today(self, p, r):
-        """ A small calendar page with a tick (sheets prepared today). """
-        page = QRectF(r.left(), r.top() + r.height() * 0.12, r.width(), r.height() * 0.88)
+    def _draw_alert(self, p, r):
+        """ A document page with an exclamation mark (orders waiting for their sheet). """
+        page = QRectF(r.left() + r.width() * 0.14, r.top(), r.width() * 0.72, r.height())
         p.setPen(Qt.NoPen)
         p.setBrush(self.color)
         p.drawRoundedRect(page, 3.5, 3.5)
-        p.setBrush(self.tile_color)
-        p.drawRoundedRect(QRectF(page.left() + page.width() * 0.12, page.top() + page.height() * 0.30,
-                                 page.width() * 0.76, page.height() * 0.58), 2, 2)
-        p.setPen(QPen(self.color, 2.2, Qt.SolidLine, Qt.RoundCap))
-        for fx in (0.30, 0.70):
-            x = r.left() + r.width() * fx
-            p.drawLine(QPointF(x, r.top()), QPointF(x, r.top() + r.height() * 0.24))
-        p.setPen(QPen(self.color, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawPolyline(QPolygonF([
-            QPointF(r.left() + r.width() * 0.30, r.top() + r.height() * 0.64),
-            QPointF(r.left() + r.width() * 0.45, r.top() + r.height() * 0.77),
-            QPointF(r.left() + r.width() * 0.70, r.top() + r.height() * 0.52)]))
+        p.setBrush(QColor("#ffffff"))
+        cx = page.center().x()
+        p.drawRoundedRect(QRectF(cx - 1.4, page.top() + page.height() * 0.24, 2.8, page.height() * 0.34), 1.4, 1.4)
+        p.drawEllipse(QPointF(cx, page.top() + page.height() * 0.74), 1.8, 1.8)
 
 
 class Chevron(QWidget):
@@ -1214,10 +1206,17 @@ REPORT_LEVELS = {
 
 
 class SettingsDialog(QDialog):
-    """ Settings window: a home page with four cards, each opening its own page. """
-    def __init__(self, config_manager, parent=None):
+    """ Settings window: a home page with four cards, each opening its own page.
+    With embedded=True it is a page inside the main window instead of a separate window. """
+    saved = pyqtSignal()        # embedded: the settings were saved
+    cancelled = pyqtSignal()    # embedded: Esc asked to leave the settings page
+
+    def __init__(self, config_manager, parent=None, embedded=False):
         super().__init__(parent)
         self.config_manager = config_manager
+        self.embedded = embedded
+        if embedded:
+            self.setWindowFlags(Qt.Widget)
         self.report_level = "detailed"
         self.setWindowTitle("ویژگی‌ها و تنظیمات")
         self.setWindowIcon(QIcon(resource_path("icon.ico")))
@@ -1369,8 +1368,11 @@ class SettingsDialog(QDialog):
         self.test_sql_button = QPushButton("آزمایش اتصال")
         self.test_sql_button.setObjectName("secondary")
         self.test_sql_button.clicked.connect(self._test_sql_connection)
+        self.sql_test_result = QLabel("")            # green / red result of the test, right next to the button
+        self.sql_test_result.setWordWrap(True)
+        buttons.setSpacing(12)
         buttons.addWidget(self.test_sql_button)
-        buttons.addStretch(1)
+        buttons.addWidget(self.sql_test_result, 1)
         box.addLayout(buttons)
         return page
 
@@ -1388,24 +1390,15 @@ class SettingsDialog(QDialog):
         page, box = self._page_shell("گزینه‌های پردازش", "document")
         # rtl_text() keeps labels that mix Persian and English (like "فایل PDF ...") in reading order.
         self.print_prep_pdf_checkbox = QCheckBox(rtl_text("فایل PDF آماده سازی چاپ شود"))
-        self.print_timing_pdf_checkbox = QCheckBox(rtl_text("فایل PDF زمانسنجی چاپ شود"))
         self.create_prep_excel_checkbox = QCheckBox(rtl_text("فایل اکسل آماده سازی ایجاد شود"))
+        self.print_timing_pdf_checkbox = QCheckBox(rtl_text("فایل PDF زمانسنجی چاپ شود"))
         self.delete_temp_checkbox = QCheckBox(rtl_text("پس از پایان پردازش، فایل‌های موقت پاک شوند"))
-        # Two rows x two columns, grouped at the RIGHT edge. In this right-to-left window the first
-        # item of a horizontal layout is on the right and Qt.AlignLeading is the right edge, so the
-        # grid is added BEFORE the stretch.
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(28)
-        grid.setVerticalSpacing(14)
-        alignment = Qt.AlignLeading | Qt.AlignVCenter
-        grid.addWidget(self.print_prep_pdf_checkbox, 0, 0, alignment=alignment)
-        grid.addWidget(self.print_timing_pdf_checkbox, 0, 1, alignment=alignment)
-        grid.addWidget(self.create_prep_excel_checkbox, 1, 0, alignment=alignment)
-        grid.addWidget(self.delete_temp_checkbox, 1, 1, alignment=alignment)
-        row = QHBoxLayout()
-        row.addLayout(grid)
-        row.addStretch(1)
-        box.addLayout(row)
+        # One option per line, grouped at the RIGHT edge (in this right-to-left window Qt.AlignLeading
+        # is the right edge).
+        box.setSpacing(14)
+        for checkbox in (self.print_prep_pdf_checkbox, self.create_prep_excel_checkbox,
+                         self.print_timing_pdf_checkbox, self.delete_temp_checkbox):
+            box.addWidget(checkbox, 0, Qt.AlignLeading | Qt.AlignVCenter)
         return page
 
     def _build_report_page(self):
@@ -1447,6 +1440,12 @@ class SettingsDialog(QDialog):
     # --------------------------------------------------------------------------
     def _go_home(self):
         self.pages.setCurrentIndex(0)
+
+    def reload(self):
+        """ Embedded page: shown again -> unsaved edits are dropped and the home page is shown. """
+        self._populate_fields()
+        self._refresh_card_status()
+        self._go_home()
 
     def keyPressEvent(self, event):
         """ Esc goes back to the home page first; on the home page it closes the window. """
@@ -1559,6 +1558,10 @@ class SettingsDialog(QDialog):
                      self.path_widgets["database_file_path"][1], self.path_widgets["output_base_path"][1]):
             edit.textChanged.connect(self._refresh_card_status)
         self.sql_auth_combo.currentIndexChanged.connect(self._refresh_card_status)
+        for edit in (self.sql_server_input, self.sql_database_input, self.sql_driver_input,
+                     self.sql_username_input, self.sql_password_input):
+            edit.textChanged.connect(self._clear_test_result)
+        self.sql_auth_combo.currentIndexChanged.connect(self._clear_test_result)
         for box in (self.print_prep_pdf_checkbox, self.print_timing_pdf_checkbox,
                     self.create_prep_excel_checkbox, self.delete_temp_checkbox):
             box.toggled.connect(self._refresh_card_status)
@@ -1590,8 +1593,20 @@ class SettingsDialog(QDialog):
 
         self.config_manager.save()
 
+    def _set_test_result(self, text, kind, tooltip=""):
+        """ kind: ok (green) | error (red) | busy (grey). """
+        color = {"ok": "#1e9e5a", "error": "#d64545", "busy": "#7a879e"}[kind]
+        self.sql_test_result.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.sql_test_result.setText(text)
+        self.sql_test_result.setToolTip(tooltip)
+
+    def _clear_test_result(self, *_):
+        """ Any change to the connection fields makes the last result out of date. """
+        self.sql_test_result.setText("")
+        self.sql_test_result.setToolTip("")
+
     def _test_sql_connection(self):
-        """Validate the currently entered SQL settings without saving them."""
+        """Validate the currently entered SQL settings without saving them; the result shows next to the button."""
         settings = dict(self.config_manager.settings)
         settings.update({
             "sql_server": self.sql_server_input.text().strip(),
@@ -1600,16 +1615,21 @@ class SettingsDialog(QDialog):
             "sql_authentication": self.sql_auth_combo.currentData(),
             "sql_username": self.sql_username_input.text().strip() if self.sql_auth_combo.currentData() == "sql" else "",
         })
+        self._set_test_result("در حال آزمایش اتصال…", "busy")
+        self.test_sql_button.setDisabled(True)
+        QApplication.processEvents()
         try:
             ErpRepository(settings).test_connection(password_override=self.sql_password_input.text() or None)
         except Exception as exc:
-            QMessageBox.warning(
-                self, "اتصال ناموفق",
-                "اتصال به SQL Server برقرار نشد. آدرس، پورت، نام دیتابیس، درایور و مجوز ورود را بررسی کنید.\n\n"
-                f"جزئیات: {exc}",
-            )
-            return
-        QMessageBox.information(self, "اتصال موفق", "اتصال به پایگاه داده با موفقیت آزمایش شد.")
+            reason = " ".join(str(exc).split())
+            short = reason if len(reason) <= 140 else reason[:140] + "…"
+            self._set_test_result(
+                f"✘  اتصال ناموفق بود: {short}", "error",
+                "آدرس، پورت، نام دیتابیس، درایور و مجوز ورود را بررسی کنید.\n\nجزئیات: " + reason)
+        else:
+            self._set_test_result("✔  اتصال به پایگاه داده برقرار شد", "ok")
+        finally:
+            self.test_sql_button.setDisabled(False)
 
     def accept(self):
         """Save settings and keep credentials out of the JSON configuration."""
@@ -1626,7 +1646,16 @@ class SettingsDialog(QDialog):
         if self.incomplete_sections:
             message += "\n\nتوجه: این بخش‌ها هنوز ناقص‌اند: " + "، ".join(self.incomplete_sections)
         QMessageBox.information(self, "ذخیره شد", message)
-        super().accept()
+        if self.embedded:
+            self.saved.emit()
+        else:
+            super().accept()
+
+    def reject(self):
+        if self.embedded:
+            self.cancelled.emit()
+        else:
+            super().reject()
 
     def _show_about(self):
         """ Shows the 'About' dialog. """
@@ -1648,11 +1677,12 @@ def fa_digits(value):
     return str(value).translate(_DIGITS_TO_PERSIAN)
 
 
-class StatCard(QFrame):
-    """ One summary figure: drawn icon, short title, big number and a one-line hint. """
+class StatCard(ClickableFrame):
+    """ A clickable summary card: drawn icon, title, big number and a hint line.
+    Clicking it chooses what the list below shows. """
     def __init__(self, kind, title, hint, color, tile_color):
-        super().__init__()
-        self.setObjectName("statCard")
+        super().__init__("statCard")
+        self.setProperty("selected", False)
         self.setLayoutDirection(Qt.RightToLeft)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
@@ -1664,16 +1694,24 @@ class StatCard(QFrame):
         title_label.setObjectName("statLabel")
         self.value_label = QLabel("—")
         self.value_label.setObjectName("statValue")
-        hint_label = QLabel(hint)
-        hint_label.setObjectName("muted")
+        self.hint_label = QLabel(hint)
+        self.hint_label.setObjectName("muted")
         text.addWidget(title_label)
         text.addWidget(self.value_label)
-        text.addWidget(hint_label)
+        text.addWidget(self.hint_label)
         layout.addLayout(text, 1)
 
     def set_value(self, value):
         """ None shows a dash (the figure is not known yet). """
         self.value_label.setText("—" if value is None else fa_digits(value))
+
+    def set_hint(self, text):
+        self.hint_label.setText(text)
+
+    def set_selected(self, selected):
+        self.setProperty("selected", bool(selected))
+        self.style().unpolish(self)
+        self.style().polish(self)
 
 
 class ProdPlanApp(QWidget):
@@ -1686,6 +1724,8 @@ class ProdPlanApp(QWidget):
         self._last_input_text = ""
         self._ready_count = None        # orders in the table (None until the first ERP read)
         self._prepared_today = None     # sheets prepared today (None = unknown)
+        self._prepared_count = None     # sheets prepared in the last 30 days (None = unknown)
+        self._view = "waiting"          # which list the cards chose: queue | prepared | waiting
         self.initUI()
 
     # --------------------------------------------------------------------------
@@ -1699,17 +1739,31 @@ class ProdPlanApp(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        # Right-to-left window: in every row the FIRST widget added sits on the RIGHT.
+        # To flip the whole window back to left-to-right, change Qt.RightToLeft to Qt.LeftToRight below.
+        top = QWidget()
+        top.setObjectName("content")                 # same name as the main page: one style sheet colours both
+        top.setLayoutDirection(Qt.RightToLeft)
+        top_layout = QVBoxLayout(top)
+        top_layout.setContentsMargins(12, 12, 12, 0)
+        top_layout.addLayout(self._build_header())
+        outer.addWidget(top)
+
+        self.page_stack = QStackedWidget()
+        outer.addWidget(self.page_stack, 1)
         self.content = QWidget()
         self.content.setObjectName("content")        # the style sheet only targets this container
-        # Right-to-left window: in every row the FIRST widget added sits on the RIGHT.
-        # To flip the whole window back to left-to-right, change this to Qt.LeftToRight.
         self.content.setLayoutDirection(Qt.RightToLeft)
-        outer.addWidget(self.content)
+        self.page_stack.addWidget(self.content)      # page 0: main page
+        self.settings_page = SettingsDialog(CONFIG, self, embedded=True)
+        self.settings_page.saved.connect(self._settings_saved)
+        self.settings_page.cancelled.connect(lambda: self._show_page(0))
+        self.page_stack.addWidget(self.settings_page)    # page 1: settings (outside "#content": own style)
 
         root = QVBoxLayout(self.content)
-        root.setContentsMargins(12, 12, 12, 12)
+        root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(10)
-        root.addLayout(self._build_header())
         root.addLayout(self._build_stat_row())
         body = QHBoxLayout()
         body.setSpacing(10)
@@ -1729,8 +1783,12 @@ class ProdPlanApp(QWidget):
         self.orders_table.cellClicked.connect(self._on_cell_clicked)
         self.orders_table.horizontalHeader().sectionClicked.connect(self._toggle_all_visible)
         self.order_input.textChanged.connect(self._update_stats)
+        self.queue_table.cellClicked.connect(self._on_queue_cell_clicked)
+        self.nav_main.clicked.connect(lambda: self._show_page(0))
 
         self.apply_stylesheet()
+        self._set_view("waiting")
+        self._show_page(0)
         self._update_stats()
 
     def _build_header(self):
@@ -1751,29 +1809,149 @@ class ProdPlanApp(QWidget):
         text.setSpacing(0)
         text.addWidget(title)
         text.addWidget(subtitle)
+        nav = QFrame()
+        nav.setObjectName("navBar")
+        nav_layout = QHBoxLayout(nav)
+        nav_layout.setContentsMargins(3, 3, 3, 3)
+        nav_layout.setSpacing(2)
+        self.nav_main = QPushButton("صفحه اصلی")
+        self.nav_settings = QPushButton("تنظیمات")
+        for button in (self.nav_main, self.nav_settings):
+            button.setObjectName("navButton")
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            nav_layout.addWidget(button)
+        self.settings_button = self.nav_settings      # disabled while processing (see set_busy)
         row.addWidget(logo)
         row.addLayout(text)
         row.addStretch(1)
+        row.addWidget(nav)
         return row
 
     def _build_stat_row(self):
-        """ Three summary cards: waiting for a sheet, selected now, prepared today. """
+        """ Three clickable cards (right to left): queue, prepared sheets, waiting for a sheet. """
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.stat_ready = StatCard("list", "آماده برنامه‌ریزی", "سریال کامل دارند، برگه تولید ندارند",
-                                   "#E6392E", "#FDEBE9")
-        self.stat_selected = StatCard("tick", "انتخاب‌شده", "برای پردازش با دکمه‌ی شروع",
-                                      "#0A86B5", "#DFF4FB")
-        self.stat_today = StatCard("today", "امروز آماده شد", "برگه تولید ثبت‌شده در ERP",
-                                   "#12B5E5", "#DFF4FB")
-        for card in (self.stat_ready, self.stat_selected, self.stat_today):
+        self.stat_queue = StatCard("list", "در صف پردازش", "شماره‌های انتخاب‌شده یا واردشده",
+                                   "#0A86B5", "#DFF4FB")
+        self.stat_prepared = StatCard("tick", "برگه تولید آماده · ۳۰ روز اخیر", "امروز: —",
+                                      "#12B5E5", "#DFF4FB")
+        self.stat_waiting = StatCard("alert", "دارای سریال، بدون برگه", "منتظر ساخت برگه تولید",
+                                     "#E6392E", "#FDEBE9")
+        self._stat_cards = {"queue": self.stat_queue, "waiting": self.stat_waiting, "prepared": self.stat_prepared}
+        for name, card in self._stat_cards.items():
+            card.clicked.connect(lambda name=name: self._set_view(name))
             row.addWidget(card, 1)
         return row
 
+    def _set_view(self, name):
+        """ Chooses which list the orders card shows (the card that was clicked gets a coloured border). """
+        index = {"queue": 0, "prepared": 1, "waiting": 2}[name]
+        titles = {"queue": "صف پردازش", "prepared": "برگه تولید آماده (۳۰ روز اخیر)",
+                  "waiting": "دارای سریال، بدون برگه تولید"}
+        self._view = name
+        self.list_stack.setCurrentIndex(index)
+        self.orders_title.setText(titles[name])
+        self.search_box.setVisible(name == "waiting")
+        for key, card in self._stat_cards.items():
+            card.set_selected(key == name)
+        self._update_badge()
+
+    def _show_page(self, index):
+        """ 0 = main page, 1 = settings (embedded page); keeps the two header buttons in step. """
+        if index == 1:
+            self.settings_page.reload()
+        self.page_stack.setCurrentIndex(index)
+        self.nav_main.setChecked(index == 0)
+        self.nav_settings.setChecked(index == 1)
+
+    def _settings_saved(self):
+        self._show_page(0)
+        self.scan_order_directory()
+
     def _update_stats(self, *_):
-        self.stat_ready.set_value(self._ready_count)
-        self.stat_selected.set_value(len(self._parse_numbers(self.order_input.text())))
-        self.stat_today.set_value(self._prepared_today)
+        queue_count = len(self._parse_numbers(self.order_input.text()))
+        self.stat_queue.set_value(queue_count)
+        self.stat_prepared.set_value(self._prepared_count)
+        self.stat_prepared.set_hint("امروز: —" if self._prepared_today is None
+                                    else f"امروز: {fa_digits(self._prepared_today)} مورد")
+        self.stat_waiting.set_value(self._ready_count)
+        self._refresh_queue_table()
+        self._update_badge()
+
+    def _update_badge(self):
+        counts = {"queue": len(self._parse_numbers(self.order_input.text())),
+                  "prepared": self._prepared_count, "waiting": self._ready_count}
+        count = counts[self._view]
+        self.orders_badge.setText("—" if count is None else f"{fa_digits(count)} سفارش")
+
+    def _refresh_queue_table(self):
+        """ The queue = the numbers in the box below (ticked rows and typed numbers alike). """
+        numbers = self._parse_numbers(self.order_input.text())
+        customers = {}
+        for row in range(self.orders_table.rowCount()):
+            customers[self.orders_table.item(row, 0).data(Qt.UserRole)] = self.orders_table.item(row, 2).text()
+        for row in range(self.prepared_table.rowCount()):      # orders prepared in the last 30 days
+            customers.setdefault(self.prepared_table.item(row, 0).text(), self.prepared_table.item(row, 1).text())
+        table = self.queue_table
+        table.setRowCount(len(numbers))
+        for row, number in enumerate(numbers):
+            for col, text in enumerate((number, customers.get(number, "—"), "✕")):
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemIsEnabled)
+                item.setTextAlignment(Qt.AlignLeading | Qt.AlignVCenter if col == 1 else Qt.AlignCenter)
+                if col == 0:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                if col == 2:
+                    item.setToolTip("حذف از صف")
+                table.setItem(row, col, item)
+        table.setVisible(bool(numbers))
+        self.queue_empty.setVisible(not numbers)
+
+    def _on_queue_cell_clicked(self, row, column):
+        """ The ✕ at the end of a queue row removes that order from the box (and unticks it). """
+        if column != 2:
+            return
+        number = self.queue_table.item(row, 0).text()
+        self._set_input_numbers([n for n in self._parse_numbers(self.order_input.text()) if n != number])
+        self._sync_table_from_input()
+
+    def _fill_prepared_table(self, rows):
+        """ rows = list_prepared_orders() result, or None when it could not be read. """
+        table = self.prepared_table
+        today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        if rows is None:
+            table.setRowCount(0)
+            self._prepared_count = None
+            self._prepared_today = None
+        else:
+            table.setRowCount(len(rows))
+            today = 0
+            for index, order in enumerate(rows):
+                number = re.sub(r"^ORD-", "", str(order.get("order_number", "")).strip(), flags=re.IGNORECASE)
+                moment = order.get("prepared_at")
+                if hasattr(moment, "strftime"):
+                    when = f"{jalali_date_text(moment)}  {moment.strftime('%H:%M')}"
+                    if moment >= today_start:
+                        today += 1
+                else:
+                    when = "-"
+                values = [number, order.get("company_name") or "", when, str(order.get("item_count", 0))]
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(Qt.ItemIsEnabled)
+                    item.setTextAlignment(Qt.AlignLeading | Qt.AlignVCenter if col == 1 else Qt.AlignCenter)
+                    if col == 0:
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                    table.setItem(index, col, item)
+            self._prepared_count = len(rows)
+            self._prepared_today = today
+        table.setVisible(table.rowCount() > 0)
+        self.prepared_empty.setVisible(table.rowCount() == 0)
 
     @staticmethod
     def _make_card(object_name="card"):
@@ -1789,28 +1967,39 @@ class ProdPlanApp(QWidget):
         layout.setSpacing(8)
 
         header = QHBoxLayout()
-        title = QLabel("سفارش‌های آماده برنامه‌ریزی")
-        title.setObjectName("cardTitle")
-        self.orders_badge = QLabel("۰ سفارش")
+        self.orders_title = QLabel()
+        self.orders_title.setObjectName("cardTitle")
+        self.orders_badge = QLabel("—")
         self.orders_badge.setObjectName("badge")
-        header.addWidget(title)
-        header.addStretch(1)
-        header.addWidget(self.orders_badge)
-        layout.addLayout(header)
-
-        search_row = QHBoxLayout()
-        search_row.setSpacing(8)
         self.refresh_button = QPushButton("⟳  بروزرسانی")
         self.refresh_button.setObjectName("primary")
+        header.addWidget(self.orders_title)
+        header.addStretch(1)
+        header.addWidget(self.orders_badge)
+        header.addWidget(self.refresh_button)
+        layout.addLayout(header)
+
+        self.search_box = QWidget()                  # the search only belongs to the "waiting" list
+        search_layout = QHBoxLayout(self.search_box)
+        search_layout.setContentsMargins(0, 0, 0, 0)
         self.order_search = QLineEdit()
         self.order_search.setPlaceholderText("جستجوی شماره سفارش یا مشتری...")
         self.order_search.setClearButtonEnabled(True)
-        search_row.addWidget(self.refresh_button)
-        search_row.addWidget(self.order_search, 1)
-        layout.addLayout(search_row)
+        search_layout.addWidget(self.order_search, 1)
+        layout.addWidget(self.search_box)
 
-        self.orders_table = self._build_orders_table()
-        layout.addWidget(self.orders_table, 1)
+        self.orders_table = self._build_orders_table()                                    # waiting list
+        self.queue_table = self._build_list_table(["شماره سفارش", "مشتری", ""], 1)
+        self.prepared_table = self._build_list_table(
+            ["شماره سفارش", "مشتری", "تاریخ آماده‌سازی", "اقلام"], 1)
+        self.queue_empty = self._empty_label(
+            "صف خالی است. سفارش‌ها را در فهرست «دارای سریال، بدون برگه» تیک بزنید یا شماره را پایین بنویسید.")
+        self.prepared_empty = self._empty_label("در ۳۰ روز اخیر برگه‌ای ثبت نشده است.")
+        self.list_stack = QStackedWidget()
+        self.list_stack.addWidget(self._table_with_empty(self.queue_table, self.queue_empty))        # 0
+        self.list_stack.addWidget(self._table_with_empty(self.prepared_table, self.prepared_empty))  # 1
+        self.list_stack.addWidget(self.orders_table)                                                 # 2
+        layout.addWidget(self.list_stack, 1)
 
         db_card = self._make_card("innerCard")
         db_layout = QHBoxLayout(db_card)
@@ -1823,6 +2012,49 @@ class ProdPlanApp(QWidget):
         layout.addWidget(db_card)
         self._set_db_status("idle")
         return card
+
+    @staticmethod
+    def _empty_label(text):
+        label = QLabel(text)
+        label.setObjectName("muted")
+        label.setAlignment(Qt.AlignCenter)
+        label.setWordWrap(True)
+        return label
+
+    @staticmethod
+    def _table_with_empty(table, empty_label):
+        """ A table plus the message shown instead of it while it has no rows. """
+        holder = QWidget()
+        holder_layout = QVBoxLayout(holder)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.addWidget(table, 1)
+        holder_layout.addWidget(empty_label, 1)
+        return holder
+
+    def _build_list_table(self, headers, stretch_column):
+        """ Read-only table with the same look as the orders table (queue and prepared lists). """
+        table = QTableWidget(0, len(headers))
+        table.setLayoutDirection(Qt.RightToLeft)
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(ORDER_ROW_HEIGHT)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.ElideRight)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        header = table.horizontalHeader()
+        header.setFixedHeight(ORDER_ROW_HEIGHT)
+        header.setHighlightSections(False)
+        header.setSectionsClickable(False)
+        for column in range(len(headers)):
+            header.setSectionResizeMode(column, QHeaderView.Stretch if column == stretch_column
+                                        else QHeaderView.ResizeToContents)
+        table.setMinimumHeight(ORDER_ROW_HEIGHT * (ORDER_TABLE_VISIBLE_ROWS + 1) + 4)
+        return table
 
     def _build_orders_table(self):
         """ Scrollable table of ready orders: it never grows taller than the window gives it. """
@@ -1912,14 +2144,9 @@ class ProdPlanApp(QWidget):
         self.process_button.setObjectName("primary")
         self.process_button.setFixedHeight(40)
         self.process_button.setMinimumWidth(170)
-        self.settings_button = QPushButton("⚙")
-        self.settings_button.setObjectName("iconButton")
-        self.settings_button.setFixedSize(40, 40)
-        self.settings_button.setToolTip("تنظیمات")
         layout.addWidget(label)
         layout.addWidget(self.order_input, 1)
         layout.addWidget(self.process_button)
-        layout.addWidget(self.settings_button)
         return card
 
     def apply_stylesheet(self):
@@ -1932,7 +2159,17 @@ class ProdPlanApp(QWidget):
             #content QLabel#appTitle { font-size: 15pt; font-weight: bold; color: #14213d; }
             #content QLabel#statLabel { font-size: 10pt; font-weight: bold; color: #3a4a68; }
             #content QLabel#statValue { font-size: 20pt; font-weight: bold; color: #14213d; }
-            #content QFrame#statCard { background-color: #ffffff; border: 1px solid #dbe7ee; border-radius: 14px; }
+            #content QFrame#statCard { background-color: #ffffff; border: 2px solid #dbe7ee; border-radius: 14px; }
+            #content QFrame#statCard:hover { border: 2px solid #8ed8f0; }
+            #content QFrame#statCard[selected="true"] { background-color: #f6fcfe; border: 2px solid #12b5e5; }
+            #content QFrame#navBar { background-color: #e1edf3; border-radius: 11px; }
+            #content QPushButton#navButton {
+                background: transparent; color: #3a4a68; border: none; border-radius: 8px;
+                padding: 7px 20px; font-weight: bold;
+            }
+            #content QPushButton#navButton:hover { color: #14213d; }
+            #content QPushButton#navButton:checked { background-color: #ffffff; color: #07698f; }
+            #content QPushButton#navButton:disabled { background: transparent; color: #9aa8b8; }
             #content QLabel#muted { color: #7a879e; font-size: 9pt; }
             #content QLabel#badge {
                 background: #dff4fb; color: #07698f; border-radius: 10px;
@@ -2100,10 +2337,10 @@ class ProdPlanApp(QWidget):
             self._fill_orders_table(orders)
             self._set_db_status("ok")
             try:
-                self._prepared_today = repo.count_prepared_today()
-            except Exception as error:      # the list still works if only this count fails
-                self._prepared_today = None
-                self.update_status(f"⚠️ شمارش برگه‌های امروز انجام نشد: {error}")
+                self._fill_prepared_table(repo.list_prepared_orders(days=30))
+            except Exception as error:      # the waiting list still works if only this query fails
+                self._fill_prepared_table(None)
+                self.update_status(f"⚠️ دریافت فهرست برگه‌های آماده انجام نشد: {error}")
             self._update_stats()
             if not has_serial_timestamp:
                 self.update_status("⚠️ در شِمای فعلی ERP تاریخ ایجاد سریال وجود ندارد؛ تاریخ تأیید نمایش‌داده نمی‌شود.")
@@ -2149,7 +2386,6 @@ class ProdPlanApp(QWidget):
             self._syncing = False
         self._sync_table_from_input()
         self._filter_orders(self.order_search.text())
-        self.orders_badge.setText(f"{fa_digits(len(orders))} سفارش")
         self._ready_count = len(orders)
         self._update_stats()
 
@@ -2294,10 +2530,11 @@ class ProdPlanApp(QWidget):
         QMessageBox.information(self, title, message)
 
     def show_settings(self):
-        """ Opens the settings dialog. """
-        dialog = SettingsDialog(CONFIG, self)
-        if dialog.exec_() == QDialog.Accepted:
-            self.scan_order_directory()
+        """ Opens the settings page (header button). """
+        if self.page_stack.currentIndex() == 1:      # already there: keep what was typed
+            self.nav_settings.setChecked(True)
+            return
+        self._show_page(1)
 
 
 # ==============================================================================
