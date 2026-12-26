@@ -695,14 +695,10 @@ class Worker(QObject):
                         files_to_delete, original_order_filename = [], None
                         order_metadata = erp_orders.get(order_num_str)
                         erp_repository = None
-                        expected_order_detail_ids = []
                         if order_metadata:
                             erp_repository = ErpRepository(self.config)
-                            expected_order_detail_ids = [
-                                int(item["order_detail_id"]) for item in order_metadata["items"]
-                            ]
                             erp_repository.begin_production_sheet_generation(
-                                f"ORD-{order_num_str}", expected_order_detail_ids
+                                f"ORD-{order_num_str}", order_metadata
                             )
                             order_sheet_path = os.path.join(order_folder, f"برگه سفارش({order_num_str}).pdf")
                             try:
@@ -864,7 +860,7 @@ class Worker(QObject):
                                     replacement_done = True
                                     temporary_main_pdf_path = None
                                     erp_repository.mark_production_sheet_prepared(
-                                        f"ORD-{order_num_str}", expected_order_detail_ids
+                                        f"ORD-{order_num_str}", order_metadata
                                     )
                                     erp_marked = True
                                 except Exception:
