@@ -67,13 +67,25 @@ class ErpRepository:
             connection.cursor().execute("SELECT 1").fetchone()
 
     @staticmethod
-    def _validate_order_for_sheet(cursor, order_number, expected_order_detail_ids):
-        """Lock and validate the active order lines before changing sheet status."""
+    def _same_text(actual, expected):
+        return str(actual or "").strip() == str(expected or "").strip()
+
+    @classmethod
+    def _validate_order_for_sheet(cls, cursor, order_number, expected_order):
+        """Lock and compare every order field used by the generated production sheet."""
         cursor.execute("""
-            SELECT o.order_id, o.order_status, od.order_detail_id, od.production_serial
+            SELECT o.order_id, o.order_status, o.order_date, o.notes, c.company_name,
+                   pf.delivery_time, pf.sales_conditions,
+                   od.order_detail_id, od.product_id, od.ordered_quantity, od.production_serial,
+                   COALESCE(NULLIF(pd.item_notes, N''), od.item_notes) AS item_notes,
+                   pd.delivery_commitment, p.technical_code, p.customer_part_name, p.unit_of_measure
             FROM sales.orders o WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN sales.companies c ON c.company_id = o.company_id
+            LEFT JOIN sales.proformas pf ON pf.proforma_id = o.proforma_id
             LEFT JOIN sales.order_details od WITH (UPDLOCK, HOLDLOCK)
                 ON od.order_id = o.order_id AND od.is_cancelled = 0
+            LEFT JOIN sales.proforma_details pd ON pd.proforma_detail_id = od.proforma_detail_id
+            LEFT JOIN sales.products p ON p.product_id = od.product_id
             WHERE o.order_number = ? AND o.is_active = 1
             ORDER BY od.order_detail_id
         """, (order_number,))
@@ -83,26 +95,55 @@ class ErpRepository:
         if any(row[1] != "ارسال به برنامه‌ریزی تولید" for row in rows):
             raise RuntimeError(f"وضعیت سفارش {order_number} اجازه تولید برگه را نمی‌دهد.")
 
-        active_rows = [row for row in rows if row[2] is not None]
-        if not active_rows or any(row[3] is None for row in active_rows):
+        expected_items = expected_order.get("items") or []
+        active_rows = [row for row in rows if row[7] is not None]
+        if not active_rows or any(row[10] is None for row in active_rows):
             raise RuntimeError(f"تمام اقلام فعال سفارش {order_number} باید سریال تولید داشته باشند.")
 
-        actual_ids = [int(row[2]) for row in active_rows]
-        expected_ids = sorted(int(item_id) for item_id in expected_order_detail_ids)
-        if len(expected_ids) != len(set(expected_ids)) or actual_ids != expected_ids:
+        expected_by_id = {
+            int(item["order_detail_id"]): item for item in expected_items
+        }
+        actual_ids = [int(row[7]) for row in active_rows]
+        if len(expected_by_id) != len(expected_items) or actual_ids != sorted(expected_by_id):
             raise RuntimeError(
-                f"اقلام سفارش {order_number} هنگام تولید برگه تغییر کرده‌اند؛ پردازش را دوباره اجرا کنید."
+                f"فهرست اقلام سفارش {order_number} هنگام تولید برگه تغییر کرده است."
             )
+
+        if rows[0][2] != expected_order.get("order_date"):
+            raise RuntimeError(f"تاریخ سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        if not cls._same_text(rows[0][3], expected_order.get("notes")):
+            raise RuntimeError(f"توضیحات سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        if not cls._same_text(rows[0][4], expected_order.get("company_name")):
+            raise RuntimeError(f"اطلاعات مشتری سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        current_delivery_time = _extract_delivery_time(rows[0][6]) or rows[0][5]
+        if not cls._same_text(current_delivery_time, expected_order.get("delivery_time")):
+            raise RuntimeError(f"اطلاعات تحویل سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+
+        for row in active_rows:
+            item = expected_by_id[int(row[7])]
+            if (
+                int(row[8]) != int(item["product_id"])
+                or int(row[9]) != int(item["quantity"])
+                or not cls._same_text(row[10], item.get("serial"))
+                or not cls._same_text(row[11], item.get("item_notes"))
+                or not cls._same_text(row[12], item.get("delivery_time"))
+                or not cls._same_text(row[13], item.get("technical_code"))
+                or not cls._same_text(row[14], item.get("product_name"))
+                or not cls._same_text(row[15], item.get("unit"))
+            ):
+                raise RuntimeError(
+                    f"اطلاعات قلم سفارش {order_number} هنگام تولید برگه تغییر کرده است."
+                )
         return int(rows[0][0])
 
-    def begin_production_sheet_generation(self, order_number, expected_order_detail_ids):
+    def begin_production_sheet_generation(self, order_number, expected_order):
         """Invalidate the previous sheet before rebuilding it, preserving its last-success timestamp."""
-        if not expected_order_detail_ids:
+        if not expected_order.get("items"):
             raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
         with self._connect() as connection:
             cursor = connection.cursor()
             order_id = self._validate_order_for_sheet(
-                cursor, order_number, expected_order_detail_ids
+                cursor, order_number, expected_order
             )
             cursor.execute("""
                 UPDATE sales.orders
@@ -116,14 +157,14 @@ class ErpRepository:
                 )
             connection.commit()
 
-    def mark_production_sheet_prepared(self, order_number, expected_order_detail_ids):
-        """Record success only if the active engineering-approved order lines are unchanged."""
-        if not expected_order_detail_ids:
+    def mark_production_sheet_prepared(self, order_number, expected_order):
+        """Record success only if all order data used in the PDF is still unchanged."""
+        if not expected_order.get("items"):
             raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
         with self._connect() as connection:
             cursor = connection.cursor()
             order_id = self._validate_order_for_sheet(
-                cursor, order_number, expected_order_detail_ids
+                cursor, order_number, expected_order
             )
             cursor.execute("""
                 UPDATE sales.orders
@@ -252,7 +293,7 @@ class ErpRepository:
                 SELECT
                     o.order_id, o.order_number, o.order_date, o.notes,
                     c.company_name, pf.delivery_time, pf.sales_conditions,
-                    od.order_detail_id, od.ordered_quantity,
+                    od.order_detail_id, od.product_id, od.ordered_quantity,
                     od.production_serial, od.item_notes,
                     p.technical_code, p.customer_part_name, p.unit_of_measure,
                     pd.delivery_commitment AS item_delivery_time,
@@ -293,6 +334,7 @@ class ErpRepository:
                 })
                 order["items"].append({
                     "order_detail_id": item["order_detail_id"],
+                    "product_id": item["product_id"],
                     "quantity": item["ordered_quantity"],
                     "serial": item["production_serial"],
                     "technical_code": item["technical_code"],
