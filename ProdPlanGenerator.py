@@ -53,6 +53,40 @@ def resource_path(relative_path):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
+def write_validated_pdf_atomically(writer, final_path):
+    """Write and validate a PDF beside its destination before replacing the final file."""
+    directory = os.path.dirname(os.path.abspath(final_path))
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".production-sheet-", suffix=".tmp.pdf", dir=directory
+    )
+    os.close(file_descriptor)
+    try:
+        with open(temporary_path, "wb") as pdf_file:
+            writer.write(pdf_file)
+            pdf_file.flush()
+            os.fsync(pdf_file.fileno())
+
+        if os.path.getsize(temporary_path) <= 0:
+            raise ValueError("فایل PDF موقت خالی است.")
+
+        with open(temporary_path, "rb") as pdf_file:
+            reader = PdfReader(pdf_file, strict=False)
+            if len(reader.pages) < 1:
+                raise ValueError("فایل PDF موقت صفحه‌ای ندارد.")
+
+        os.replace(temporary_path, final_path)
+        return final_path
+    except Exception:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                logging.getLogger("ProdPlan.PDF").exception(
+                    "Could not remove temporary PDF: %s", temporary_path
+                )
+        raise
+
+
 # ==============================================================================
 # User-writable application data and logging
 # ==============================================================================
@@ -660,7 +694,16 @@ class Worker(QObject):
                         main_merger, preparation_merger, timing_merger = PdfWriter(), PdfWriter(), PdfWriter()
                         files_to_delete, original_order_filename = [], None
                         order_metadata = erp_orders.get(order_num_str)
+                        erp_repository = None
+                        expected_order_detail_ids = []
                         if order_metadata:
+                            erp_repository = ErpRepository(self.config)
+                            expected_order_detail_ids = [
+                                int(item["order_detail_id"]) for item in order_metadata["items"]
+                            ]
+                            erp_repository.begin_production_sheet_generation(
+                                f"ORD-{order_num_str}", expected_order_detail_ids
+                            )
                             order_sheet_path = os.path.join(order_folder, f"برگه سفارش({order_num_str}).pdf")
                             try:
                                 create_order_sheet_pdf(order_metadata, order_sheet_path, resource_path("IRAN.ttf"))
@@ -755,8 +798,12 @@ class Worker(QObject):
                         final_main_pdf_path = None
                         if len(main_merger.pages) > 0:
                             final_main_pdf_path = os.path.join(order_folder, merged_pdf_filename(order_metadata, order_num_str))
-                            with open(final_main_pdf_path, "wb") as f: main_merger.write(f)
-                            self._log(f"  ✔ فایل اصلی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
+                            try:
+                                write_validated_pdf_atomically(main_merger, final_main_pdf_path)
+                                self._log(f"  ✔ فایل اصلی معتبر سفارش {order_num_str} ذخیره شد.\n")
+                            except Exception as pdf_error:
+                                final_main_pdf_path = None
+                                self._flag_problem(f"ذخیره یا اعتبارسنجی فایل PDF اصلی ناموفق بود: {pdf_error}")
                         else:
                             self._flag_problem("فایل اصلی ساخته نشد")
 
@@ -804,7 +851,11 @@ class Worker(QObject):
                             self._log(f"  ✘ وضعیت «برگه تولید آماده» برای سفارش {order_num_str} در ERP ثبت نشد، چون: {reasons}\n")
                         else:
                             try:
-                                ErpRepository(self.config).mark_production_sheet_prepared(f"ORD-{order_num_str}")
+                                if erp_repository is None:
+                                    raise RuntimeError("اطلاعات سفارش برای ثبت وضعیت برگه در ERP موجود نیست.")
+                                erp_repository.mark_production_sheet_prepared(
+                                    f"ORD-{order_num_str}", expected_order_detail_ids
+                                )
                                 erp_marked = True
                                 self._log(f"  ✔ وضعیت برگه تولید سفارش {order_num_str} در ERP ثبت شد.\n")
                             except Exception as error:
