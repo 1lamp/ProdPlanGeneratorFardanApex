@@ -27,7 +27,7 @@ from order_sheet_pdf import create_order_sheet_pdf, merged_pdf_filename, jalali_
 # === Third-Party Libraries ===
 import pandas as pd
 import xlwings as xw
-from PyPDF2 import PdfWriter
+from PyPDF2 import PdfReader, PdfWriter
 from PyQt5.QtCore import QObject, QThread, pyqtSignal, Qt, QTimer, QPointF, QRectF, QUrl, QSize
 from PyQt5.QtGui import (
     QFont, QIcon, QPixmap, QFontDatabase, QPainter, QPainterPath, QColor, QPolygonF, QPen, QDesktopServices
@@ -497,10 +497,10 @@ class Worker(QObject):
                 return
 
             # The UI accepts/displays only the numeric part, while ERP stores ORD-<number>.
-            entered_order_numbers = [
+            entered_order_numbers = list(dict.fromkeys(
                 re.sub(r"^ORD-", "", num.strip(), flags=re.IGNORECASE)
                 for num in self.order_numbers_str.strip().split('\n') if num.strip()
-            ]
+            ))
             if not entered_order_numbers:
                 self.error_signal.emit(
                     "ورودی خالی", 
@@ -517,7 +517,13 @@ class Worker(QObject):
             self._log("⏳ در حال دریافت سفارش‌ها از ERP (فقط‌خواندنی) . . .\n")
             erp_orders_raw = ErpRepository(self.config).get_orders_for_processing(order_numbers_list)
             if not erp_orders_raw:
-                self.warning_signal.emit("یافت نشد", "برای شماره‌های واردشده، سفارش فعالی در ERP یافت نشد.")
+                missing_text = "، ".join(entered_order_numbers)
+                self._log(f"⚠️ هیچ‌یک از سفارش‌های واردشده در ERP پیدا نشدند: {missing_text}\n")
+                self.progress_changed.emit(len(entered_order_numbers), len(entered_order_numbers))
+                self.warning_signal.emit(
+                    "سفارش پیدا نشد",
+                    "برای هیچ‌یک از شماره‌های واردشده سفارش فعال در ERP یافت نشد:\n" + missing_text
+                )
                 self.finished.emit()
                 return
 
@@ -547,183 +553,218 @@ class Worker(QObject):
                 self.db_wb = app.books.open(database_file_path, read_only=True)
                 db_sheet = self.db_wb.sheets[DATABASE_SHEET_NAME]
 
-                total_orders = int(filtered_df[COL_ORDER_NUM].nunique())
-                processed_orders = 0
-                self.progress_changed.emit(0, total_orders)
+                total_orders = len(entered_order_numbers)
+                processed_orders = len(missing_orders)
+                self.progress_changed.emit(processed_orders, total_orders)
                 for order_num, group in filtered_df.groupby(COL_ORDER_NUM.strip()):
                     order_num_str = str(order_num)
-                    self._log(
-                        f"=======   شروع پردازش سفارش شماره {order_num_str}   =======\n"
-                    )
-                    order_folder = os.path.join(output_base_path, order_num_str)
-                    os.makedirs(order_folder, exist_ok=True)
+                    main_merger = preparation_merger = timing_merger = None
+                    erp_marked = False
                     self._order_problems = []
-                    main_merger, preparation_merger, timing_merger = PdfWriter(), PdfWriter(), PdfWriter()
-                    files_to_delete, original_order_filename = [], None
-                    order_metadata = erp_orders.get(order_num_str)
-                    if order_metadata:
-                        order_sheet_path = os.path.join(order_folder, f"برگه سفارش({order_num_str}).pdf")
-                        try:
-                            create_order_sheet_pdf(order_metadata, order_sheet_path, resource_path("IRAN.ttf"))
-                            main_merger.append(order_sheet_path)
-                            files_to_delete.append(order_sheet_path)
-                            self._log(f"✔ برگه سفارش از ERP ساخته شد: {order_sheet_path}\n")
-                        except Exception as error:
-                            self._log(f"✘ ساخت برگه سفارش ERP ناموفق بود: {error}\n")
-                            self._flag_problem("ساخت برگه سفارش ERP")
-                    preparation_excel_data = []
-                    preparation_excel_headers = [
-                        "ردیف",
-                        "شماره سفارش",
-                        "کد محصول",
-                        "شرح کالا",
-                        "تعداد",
-                        "اندازه برش",
-                        "تاریخ نیاز",
-                        "توضیحات",
-                        "امضای تحویل گیرنده"
-                    ]
-
-                    # Current order sheet is generated from ERP; legacy order PDFs are not used.
-                    for _, row in group.iterrows():
-                        original_product_code = str(row[COL_PRODUCT_CODE.strip()])
-                        quantity = row[COL_QUANTITY.strip()]
+                    try:
                         self._log(
-                            f"\n   ✨  بررسی کد محصول {original_product_code}\n"
+                            f"=======   شروع پردازش سفارش شماره {order_num_str}   =======\n"
                         )
-                        
-                        valid_product_codes = []
-                        db_sheet.range(CELL_PRODUCT_CODE).value = original_product_code
-                        if str(db_sheet.range(CELL_CHECK).value).strip().lower() != 'empty':
-                            valid_product_codes.append(original_product_code)
-                        else:
-                            for suffix in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-                                variant_code = f"{original_product_code}{suffix}"
-                                db_sheet.range(CELL_PRODUCT_CODE).value = variant_code
-                                if str(db_sheet.range(CELL_CHECK).value).strip().lower() != 'empty':
-                                    valid_product_codes.append(variant_code)
-                                else: break
-                        
-                        if not valid_product_codes:
+                        order_folder = os.path.join(output_base_path, order_num_str)
+                        os.makedirs(order_folder, exist_ok=True)
+                        self._order_problems = []
+                        main_merger, preparation_merger, timing_merger = PdfWriter(), PdfWriter(), PdfWriter()
+                        files_to_delete, original_order_filename = [], None
+                        order_metadata = erp_orders.get(order_num_str)
+                        if order_metadata:
+                            order_sheet_path = os.path.join(order_folder, f"برگه سفارش({order_num_str}).pdf")
+                            try:
+                                create_order_sheet_pdf(order_metadata, order_sheet_path, resource_path("IRAN.ttf"))
+                                main_merger.append(order_sheet_path)
+                                files_to_delete.append(order_sheet_path)
+                                self._log(f"✔ برگه سفارش از ERP ساخته شد: {order_sheet_path}\n")
+                            except Exception as error:
+                                self._log(f"✘ ساخت برگه سفارش ERP ناموفق بود: {error}\n")
+                                self._flag_problem("ساخت برگه سفارش ERP")
+                        preparation_excel_data = []
+                        preparation_excel_headers = [
+                            "ردیف",
+                            "شماره سفارش",
+                            "کد محصول",
+                            "شرح کالا",
+                            "تعداد",
+                            "اندازه برش",
+                            "تاریخ نیاز",
+                            "توضیحات",
+                            "امضای تحویل گیرنده"
+                        ]
+
+                        # Current order sheet is generated from ERP; legacy order PDFs are not used.
+                        for _, row in group.iterrows():
+                            original_product_code = str(row[COL_PRODUCT_CODE.strip()])
+                            quantity = row[COL_QUANTITY.strip()]
                             self._log(
-                                f"  ❗ هشدار: محصول {original_product_code} نامعتبر است. این آیتم نادیده گرفته شد.\n"
-                            )
-                            self._flag_problem(f"محصول {original_product_code} نامعتبر است")
-                            continue
-                        
-                        for final_code in valid_product_codes:
-                            self._log(
-                                f"          🚀 شروع فرآیند چاپ برای کد محصول {final_code}\n"
+                                f"\n   ✨  بررسی کد محصول {original_product_code}\n"
                             )
                             
-                            mergers = (main_merger, preparation_merger, timing_merger)
-                            mergers, files_to_delete, preparation_excel_data = self._process_product(
-                                final_code, order_num_str, quantity, order_folder, db_sheet, mergers, 
-                                files_to_delete, preparation_excel_data, technical_drawing_paths
-                            )
-                            main_merger, preparation_merger, timing_merger = mergers
-
-                            sub_components = []
-                            try:
-                                bom_range = db_sheet.range('C5:C64').options(ndim=1).value
-                                for cell_value in bom_range:
-                                    if isinstance(cell_value, str):
-                                        found_codes = re.findall(r'(TS-\d+|TF-\d+)', cell_value, re.IGNORECASE)
-                                        if found_codes:
-                                            sub_components.extend(found_codes)
-                                sub_components = sorted(list(set(sub_components)))
-                            except Exception as e:
+                            valid_product_codes = []
+                            db_sheet.range(CELL_PRODUCT_CODE).value = original_product_code
+                            if str(db_sheet.range(CELL_CHECK).value).strip().lower() != 'empty':
+                                valid_product_codes.append(original_product_code)
+                            else:
+                                for suffix in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                                    variant_code = f"{original_product_code}{suffix}"
+                                    db_sheet.range(CELL_PRODUCT_CODE).value = variant_code
+                                    if str(db_sheet.range(CELL_CHECK).value).strip().lower() != 'empty':
+                                        valid_product_codes.append(variant_code)
+                                    else: break
+                            
+                            if not valid_product_codes:
                                 self._log(
-                                    f"  ✘ خطا در جستجوی قطعات جانبی: {e}\n"
+                                    f"  ❗ هشدار: محصول {original_product_code} نامعتبر است. این آیتم نادیده گرفته شد.\n"
                                 )
-                                self._flag_problem(f"جستجوی قطعات جانبی {final_code}")
-
-                            if sub_components:
+                                self._flag_problem(f"محصول {original_product_code} نامعتبر است")
+                                continue
+                            
+                            for final_code in valid_product_codes:
                                 self._log(
-                                    f"  🔍 قطعات جانبی یافت شد: {', '.join(sub_components)}\n"
+                                    f"          🚀 شروع فرآیند چاپ برای کد محصول {final_code}\n"
                                 )
-                                for sub_code in sub_components:
+                                
+                                mergers = (main_merger, preparation_merger, timing_merger)
+                                mergers, files_to_delete, preparation_excel_data = self._process_product(
+                                    final_code, order_num_str, quantity, order_folder, db_sheet, mergers, 
+                                    files_to_delete, preparation_excel_data, technical_drawing_paths
+                                )
+                                main_merger, preparation_merger, timing_merger = mergers
+
+                                sub_components = []
+                                try:
+                                    bom_range = db_sheet.range('C5:C64').options(ndim=1).value
+                                    for cell_value in bom_range:
+                                        if isinstance(cell_value, str):
+                                            found_codes = re.findall(r'(TS-\d+|TF-\d+)', cell_value, re.IGNORECASE)
+                                            if found_codes:
+                                                sub_components.extend(found_codes)
+                                    sub_components = sorted(list(set(sub_components)))
+                                except Exception as e:
                                     self._log(
-                                        f"    🚀 شروع فرآیند چاپ برای {sub_code}\n"
+                                        f"  ✘ خطا در جستجوی قطعات جانبی: {e}\n"
                                     )
-                                    mergers, files_to_delete, preparation_excel_data = self._process_product(
-                                        sub_code, order_num_str, quantity, order_folder, db_sheet, mergers,
-                                        files_to_delete, preparation_excel_data, technical_drawing_paths,
-                                        is_sub_component=True
+                                    self._flag_problem(f"جستجوی قطعات جانبی {final_code}")
+
+                                if sub_components:
+                                    self._log(
+                                        f"  🔍 قطعات جانبی یافت شد: {', '.join(sub_components)}\n"
                                     )
-                                    main_merger, preparation_merger, timing_merger = mergers
-                    
-                    final_main_pdf_path = None
-                    if len(main_merger.pages) > 0:
-                        final_main_pdf_path = os.path.join(order_folder, merged_pdf_filename(order_metadata, order_num_str))
-                        with open(final_main_pdf_path, "wb") as f: main_merger.write(f)
-                        self._log(f"  ✔ فایل اصلی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
-                    else:
-                        self._flag_problem("فایل اصلی ساخته نشد")
+                                    for sub_code in sub_components:
+                                        self._log(
+                                            f"    🚀 شروع فرآیند چاپ برای {sub_code}\n"
+                                        )
+                                        mergers, files_to_delete, preparation_excel_data = self._process_product(
+                                            sub_code, order_num_str, quantity, order_folder, db_sheet, mergers,
+                                            files_to_delete, preparation_excel_data, technical_drawing_paths,
+                                            is_sub_component=True
+                                        )
+                                        main_merger, preparation_merger, timing_merger = mergers
+                        
+                        final_main_pdf_path = None
+                        if len(main_merger.pages) > 0:
+                            final_main_pdf_path = os.path.join(order_folder, merged_pdf_filename(order_metadata, order_num_str))
+                            with open(final_main_pdf_path, "wb") as f: main_merger.write(f)
+                            self._log(f"  ✔ فایل اصلی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
+                        else:
+                            self._flag_problem("فایل اصلی ساخته نشد")
 
-                    if len(preparation_merger.pages) > 0:
-                        with open(os.path.join(order_folder, f"آماده سازی({order_num_str}).pdf"), "wb") as f: preparation_merger.write(f)
-                        self._log(f"  ✔ فایل آماده سازی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
-                    
-                    if len(timing_merger.pages) > 0:
-                        with open(os.path.join(order_folder, f"زمانسنجی({order_num_str}).pdf"), "wb") as f: timing_merger.write(f)
-                        self._log(f"  ✔ فایل زمانسنجی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
+                        if len(preparation_merger.pages) > 0:
+                            with open(os.path.join(order_folder, f"آماده سازی({order_num_str}).pdf"), "wb") as f: preparation_merger.write(f)
+                            self._log(f"  ✔ فایل آماده سازی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
+                        
+                        if len(timing_merger.pages) > 0:
+                            with open(os.path.join(order_folder, f"زمانسنجی({order_num_str}).pdf"), "wb") as f: timing_merger.write(f)
+                            self._log(f"  ✔ فایل زمانسنجی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
 
-                    if self.config.get('create_preparation_excel', False) and preparation_excel_data:
-                        try:
-                            prep_excel_path = os.path.join(order_folder, f"آماده سازی({order_num_str}).xlsx")
-                            df_prep = pd.DataFrame(preparation_excel_data)
-                            df_prep.insert(0, 'ردیف', range(1, len(df_prep) + 1))
-                            df_prep = df_prep.reindex(columns=preparation_excel_headers)
-                            df_prep.to_excel(prep_excel_path, index=False, engine='openpyxl')
-                            self._log(f"  ✔ فایل اکسل آماده سازی برای سفارش {order_num_str} ذخیره شد.\n")
-                        except Exception as e:
-                            self._log(f"  ✘ خطا در ذخیره فایل اکسل آماده سازی: {e}\n")
-                            self._flag_problem("ذخیره فایل اکسل آماده سازی")
-                    
-                    main_merger.close(); preparation_merger.close(); timing_merger.close()
-
-                    # Record "production sheet prepared" in ERP only now: every output of this order has been
-                    # written and nothing went wrong on the way. A wrong "prepared" flag would hide the order
-                    # from the planning list; a missing one simply leaves it visible there.
-                    if not self._order_problems and not (final_main_pdf_path and os.path.exists(final_main_pdf_path)):
-                        self._flag_problem("فایل اصلی روی دیسک پیدا نشد")
-                    if self._order_problems:
-                        self._unmarked_orders.append(order_num_str)
-                        reasons = "؛ ".join(dict.fromkeys(self._order_problems))
-                        self._log(f"  ✘ وضعیت «برگه تولید آماده» برای سفارش {order_num_str} در ERP ثبت نشد، چون: {reasons}\n")
-                    else:
-                        try:
-                            ErpRepository(self.config).mark_production_sheet_prepared(f"ORD-{order_num_str}")
-                            self._log(f"  ✔ وضعیت برگه تولید سفارش {order_num_str} در ERP ثبت شد.\n")
-                        except Exception as error:
-                            self._unmarked_orders.append(order_num_str)
-                            self._log(f"  ✘ خطا در ثبت وضعیت برگه تولید سفارش {order_num_str} در ERP: {error}\n")
-
-                    if self.config['delete_temp_files'] and files_to_delete:
-                        self._log(
-                            f"\n  ⏳ شروع پاکسازی فایل‌های موقت برای سفارش {order_num_str} . . .\n"
-                        )
-                        if final_main_pdf_path and final_main_pdf_path in files_to_delete:
-                            files_to_delete.remove(final_main_pdf_path)
-                            self._log(
-                                f"    - فایل نهایی {os.path.basename(final_main_pdf_path)} از لیست حذف خارج شد.\n"
-                            )
-                        deleted_count = 0
-                        for file_path in files_to_delete:
+                        if self.config.get('create_preparation_excel', False) and preparation_excel_data:
                             try:
-                                if os.path.exists(file_path): os.remove(file_path); deleted_count += 1
+                                prep_excel_path = os.path.join(order_folder, f"آماده سازی({order_num_str}).xlsx")
+                                df_prep = pd.DataFrame(preparation_excel_data)
+                                df_prep.insert(0, 'ردیف', range(1, len(df_prep) + 1))
+                                df_prep = df_prep.reindex(columns=preparation_excel_headers)
+                                df_prep.to_excel(prep_excel_path, index=False, engine='openpyxl')
+                                self._log(f"  ✔ فایل اکسل آماده سازی برای سفارش {order_num_str} ذخیره شد.\n")
                             except Exception as e:
-                                self._log(
-                                    f"    ❗ خطا در حذف فایل {os.path.basename(file_path)}: {e}\n"
-                                )
-                        self._log(
-                            f"    ✔ {deleted_count} فایل موقت با موفقیت حذف شد.\n"
-                        )
+                                self._log(f"  ✘ خطا در ذخیره فایل اکسل آماده سازی: {e}\n")
+                                self._flag_problem("ذخیره فایل اکسل آماده سازی")
+                        
+                        # Record "production sheet prepared" in ERP only now: every output of this order has been
+                        # written and nothing went wrong on the way. A wrong "prepared" flag would hide the order
+                        # from the planning list; a missing one simply leaves it visible there.
+                        # Validate the final merged order PDF independently of earlier order problems.
+                        if not final_main_pdf_path:
+                            self._flag_problem("فایل اصلی ساخته نشد")
+                        elif not os.path.isfile(final_main_pdf_path):
+                            self._flag_problem("فایل PDF اصلی سفارش روی دیسک پیدا نشد")
+                        elif os.path.getsize(final_main_pdf_path) <= 0:
+                            self._flag_problem("فایل PDF اصلی سفارش خالی است")
+                        else:
+                            try:
+                                with open(final_main_pdf_path, "rb") as pdf_file:
+                                    reader = PdfReader(pdf_file, strict=False)
+                                    if len(reader.pages) < 1:
+                                        self._flag_problem("فایل PDF اصلی سفارش صفحه‌ای ندارد")
+                            except Exception as pdf_error:
+                                self._flag_problem(f"فایل PDF اصلی سفارش قابل خواندن نیست: {pdf_error}")
+                        if self._order_problems:
+                            self._unmarked_orders.append(order_num_str)
+                            reasons = "؛ ".join(dict.fromkeys(self._order_problems))
+                            self._log(f"  ✘ وضعیت «برگه تولید آماده» برای سفارش {order_num_str} در ERP ثبت نشد، چون: {reasons}\n")
+                        else:
+                            try:
+                                ErpRepository(self.config).mark_production_sheet_prepared(f"ORD-{order_num_str}")
+                                erp_marked = True
+                                self._log(f"  ✔ وضعیت برگه تولید سفارش {order_num_str} در ERP ثبت شد.\n")
+                            except Exception as error:
+                                self._unmarked_orders.append(order_num_str)
+                                self._log(f"  ✘ خطا در ثبت وضعیت برگه تولید سفارش {order_num_str} در ERP: {error}\n")
 
-                    processed_orders += 1
-                    self.progress_changed.emit(processed_orders, total_orders)
-                
+                        if self.config['delete_temp_files'] and files_to_delete:
+                            self._log(
+                                f"\n  ⏳ شروع پاکسازی فایل‌های موقت برای سفارش {order_num_str} . . .\n"
+                            )
+                            if final_main_pdf_path and final_main_pdf_path in files_to_delete:
+                                files_to_delete.remove(final_main_pdf_path)
+                                self._log(
+                                    f"    - فایل نهایی {os.path.basename(final_main_pdf_path)} از لیست حذف خارج شد.\n"
+                                )
+                            deleted_count = 0
+                            for file_path in files_to_delete:
+                                try:
+                                    if os.path.exists(file_path): os.remove(file_path); deleted_count += 1
+                                except Exception as e:
+                                    self._log(
+                                        f"    ❗ خطا در حذف فایل {os.path.basename(file_path)}: {e}\n"
+                                    )
+                            self._log(
+                                f"    ✔ {deleted_count} فایل موقت با موفقیت حذف شد.\n"
+                            )
+
+                    
+
+                    except Exception as error:
+                        self._log(f"  ✘ خطای پیش‌بینی‌نشده در پردازش سفارش {order_num_str}: {error}\n")
+                        if not erp_marked and order_num_str not in self._unmarked_orders:
+                            self._unmarked_orders.append(order_num_str)
+                        # A single order failure must not stop later orders. A lost Excel workbook is
+                        # infrastructure failure, so it still aborts the remaining work.
+                        try:
+                            self.db_wb.sheets[DATABASE_SHEET_NAME].name
+                        except Exception as workbook_error:
+                            raise RuntimeError(f"فایل اکسل دیتابیس دیگر در دسترس نیست: {workbook_error}") from error
+                    finally:
+                        for writer in (main_merger, preparation_merger, timing_merger):
+                            if writer is not None:
+                                try:
+                                    writer.close()
+                                except Exception as close_error:
+                                    self._log(f"  ⚠️ بستن فایل PDF موقت سفارش {order_num_str} با خطا مواجه شد: {close_error}\n")
+                        processed_orders += 1
+                        self.progress_changed.emit(processed_orders, total_orders)
+
                 # Close the workbook defensively. Excel may already have exited,
                 # in which case xlwings can raise an RPC error during cleanup.
                 try:
@@ -735,33 +776,33 @@ class Worker(QObject):
                 finally:
                     self.db_wb = None
                 drawings_note = self._missing_drawings_text()      # informational only
-                if self._unmarked_orders:
-                    numbers = "، ".join(self._unmarked_orders)
-                    self._log(f"\n✘ پردازش تمام شد، اما وضعیت ERP این سفارش‌ها ثبت نشد: {numbers}\n")
-                    message = (
-                        f"فایل‌ها ساخته شدند، اما وضعیت «برگه تولید آماده» در ERP ثبت نشد برای:\n{numbers}\n\n"
-                        "دلیل هر مورد در گزارش آمده است؛ این سفارش‌ها در فهرست «دارای سریال، بدون برگه» می‌مانند."
-                    )
+                if self._unmarked_orders or missing_orders:
+                    message_parts = []
+                    if missing_orders:
+                        numbers = "، ".join(missing_orders)
+                        self._log(f"\n⚠️ سفارش‌های فعال پیدا نشدند: {numbers}\n")
+                        message_parts.append("سفارش‌های فعال زیر در ERP پیدا نشدند:\n" + numbers)
+                    if self._unmarked_orders:
+                        numbers = "، ".join(dict.fromkeys(self._unmarked_orders))
+                        self._log(f"\n✘ وضعیت ERP برای این سفارش‌ها ثبت نشد: {numbers}\n")
+                        message_parts.append(
+                            "وضعیت «برگه تولید آماده» برای سفارش‌های زیر ثبت نشد:\n" + numbers +
+                            "\nدلیل هر مورد در گزارش پردازش آمده است."
+                        )
                     if drawings_note:
                         self._log(f"\n⚠️ {drawings_note}\n")
-                        message += "\n\n" + drawings_note
-                    self.warning_signal.emit("اتمام عملیات با هشدار", message)
+                        message_parts.append(drawings_note)
+                    self.warning_signal.emit("اتمام عملیات با هشدار", "\n\n".join(message_parts))
                 elif drawings_note:
-                    self._log(
-                        "\n💯 عملیات پردازش با موفقیت به پایان رسید.\n"
-                    )
+                    self._log("\n💯 عملیات پردازش با موفقیت به پایان رسید.\n")
                     self._log(f"⚠️ {drawings_note}\n")
                     self.warning_signal.emit(
                         "اتمام عملیات با هشدار",
                         "تمام سفارش‌ها پردازش شدند و وضعیتشان در ERP ثبت شد.\n\n" + drawings_note
                     )
                 else:
-                    self._log(
-                        "\n💯 عملیات پردازش با موفقیت به پایان رسید.\n"
-                    )
-                    self.info_signal.emit(
-                        "اتمام عملیات", "تمام سفارش‌ها با موفقیت پردازش شدند."
-                    )
+                    self._log("\n💯 عملیات پردازش با موفقیت به پایان رسید.\n")
+                    self.info_signal.emit("اتمام عملیات", "تمام سفارش‌ها با موفقیت پردازش شدند.")
         except FileNotFoundError as e:
             msg = (
                 f"فایل یا مسیر مورد نظر یافت نشد:\n{e.filename}\n\n"
