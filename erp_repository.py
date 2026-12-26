@@ -66,16 +66,120 @@ class ErpRepository:
         with self._connect(password_override=password_override) as connection:
             connection.cursor().execute("SELECT 1").fetchone()
 
-    def mark_production_sheet_prepared(self, order_number):
-        """Record the latest successful production-sheet generation for one order."""
+    @staticmethod
+    def _same_text(actual, expected):
+        return str(actual or "").strip() == str(expected or "").strip()
+
+    @classmethod
+    def _validate_order_for_sheet(cls, cursor, order_number, expected_order):
+        """Lock and compare every order field used by the generated production sheet."""
+        cursor.execute("""
+            SELECT o.order_id, o.order_status, o.order_date, o.notes, c.company_name,
+                   pf.delivery_time, pf.sales_conditions,
+                   od.order_detail_id, od.product_id, od.ordered_quantity, od.production_serial,
+                   COALESCE(NULLIF(pd.item_notes, N''), od.item_notes) AS item_notes,
+                   pd.delivery_commitment, p.technical_code, p.customer_part_name,
+                   p.unit_of_measure, pt.product_type_code
+            FROM sales.orders o WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN sales.companies c WITH (UPDLOCK, HOLDLOCK)
+                ON c.company_id = o.company_id
+            LEFT JOIN sales.proformas pf WITH (UPDLOCK, HOLDLOCK)
+                ON pf.proforma_id = o.proforma_id
+            LEFT JOIN sales.order_details od WITH (UPDLOCK, HOLDLOCK)
+                ON od.order_id = o.order_id AND od.is_cancelled = 0
+            LEFT JOIN sales.proforma_details pd WITH (UPDLOCK, HOLDLOCK)
+                ON pd.proforma_detail_id = od.proforma_detail_id
+            LEFT JOIN sales.products p WITH (UPDLOCK, HOLDLOCK)
+                ON p.product_id = od.product_id
+            LEFT JOIN lookup.product_types pt WITH (UPDLOCK, HOLDLOCK)
+                ON pt.product_type_id = p.product_type_id
+            WHERE o.order_number = ? AND o.is_active = 1
+            ORDER BY od.order_detail_id
+        """, (order_number,))
+        rows = cursor.fetchall()
+        if not rows:
+            raise RuntimeError(f"سفارش فعال {order_number} در ERP پیدا نشد.")
+        if any(row[1] != "ارسال به برنامه‌ریزی تولید" for row in rows):
+            raise RuntimeError(f"وضعیت سفارش {order_number} اجازه تولید برگه را نمی‌دهد.")
+
+        expected_items = expected_order.get("items") or []
+        active_rows = [row for row in rows if row[7] is not None]
+        if not active_rows or any(row[10] is None for row in active_rows):
+            raise RuntimeError(f"تمام اقلام فعال سفارش {order_number} باید سریال تولید داشته باشند.")
+
+        expected_by_id = {
+            int(item["order_detail_id"]): item for item in expected_items
+        }
+        actual_ids = [int(row[7]) for row in active_rows]
+        if len(expected_by_id) != len(expected_items) or actual_ids != sorted(expected_by_id):
+            raise RuntimeError(
+                f"فهرست اقلام سفارش {order_number} هنگام تولید برگه تغییر کرده است."
+            )
+
+        if rows[0][2] != expected_order.get("order_date"):
+            raise RuntimeError(f"تاریخ سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        if not cls._same_text(rows[0][3], expected_order.get("notes")):
+            raise RuntimeError(f"توضیحات سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        if not cls._same_text(rows[0][4], expected_order.get("company_name")):
+            raise RuntimeError(f"اطلاعات مشتری سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+        current_delivery_time = _extract_delivery_time(rows[0][6]) or rows[0][5]
+        if not cls._same_text(current_delivery_time, expected_order.get("delivery_time")):
+            raise RuntimeError(f"اطلاعات تحویل سفارش {order_number} هنگام تولید برگه تغییر کرده است.")
+
+        for row in active_rows:
+            item = expected_by_id[int(row[7])]
+            if (
+                int(row[8]) != int(item["product_id"])
+                or int(row[9]) != int(item["quantity"])
+                or not cls._same_text(row[10], item.get("serial"))
+                or not cls._same_text(row[11], item.get("item_notes"))
+                or not cls._same_text(row[12], item.get("delivery_time"))
+                or not cls._same_text(row[13], item.get("technical_code"))
+                or not cls._same_text(row[14], item.get("product_name"))
+                or not cls._same_text(row[15], item.get("unit"))
+                or not cls._same_text(row[16], item.get("product_type_code"))
+            ):
+                raise RuntimeError(
+                    f"اطلاعات قلم سفارش {order_number} هنگام تولید برگه تغییر کرده است."
+                )
+        return int(rows[0][0])
+
+    def begin_production_sheet_generation(self, order_number, expected_order):
+        """Invalidate the previous sheet before rebuilding it, preserving its last-success timestamp."""
+        if not expected_order.get("items"):
+            raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
         with self._connect() as connection:
             cursor = connection.cursor()
+            order_id = self._validate_order_for_sheet(
+                cursor, order_number, expected_order
+            )
+            cursor.execute("""
+                UPDATE sales.orders
+                SET production_sheet_prepared = 0
+                WHERE order_id = ? AND is_active = 1
+            """, (order_id,))
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise RuntimeError(
+                    f"شروع بازتولید برگه سفارش {order_number} در ERP ثبت نشد."
+                )
+            connection.commit()
+
+    def mark_production_sheet_prepared(self, order_number, expected_order):
+        """Record success only if all order data used in the PDF is still unchanged."""
+        if not expected_order.get("items"):
+            raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            order_id = self._validate_order_for_sheet(
+                cursor, order_number, expected_order
+            )
             cursor.execute("""
                 UPDATE sales.orders
                 SET production_sheet_prepared = 1,
                     production_sheet_prepared_at = SYSUTCDATETIME()
-                WHERE order_number = ? AND is_active = 1
-            """, (order_number,))
+                WHERE order_id = ? AND is_active = 1
+            """, (order_id,))
             if cursor.rowcount != 1:
                 connection.rollback()
                 raise RuntimeError(
@@ -147,9 +251,11 @@ class ErpRepository:
                     {serial_date_expression} AS serial_approved_at
                 FROM sales.orders o
                 INNER JOIN sales.companies c ON c.company_id = o.company_id
-                INNER JOIN sales.order_details od ON od.order_id = o.order_id
+                INNER JOIN sales.order_details od
+                    ON od.order_id = o.order_id AND od.is_cancelled = 0
                 WHERE o.is_active = 1
-                  AND o.production_sheet_prepared = 0
+                  AND o.order_status = N'ارسال به برنامه‌ریزی تولید'
+                  AND ISNULL(o.production_sheet_prepared, 0) = 0
                 GROUP BY o.order_id, o.order_number, o.order_date, c.company_name
                 HAVING COUNT(od.order_detail_id) > 0
                    AND COUNT(od.production_serial) = COUNT(od.order_detail_id)
@@ -195,19 +301,31 @@ class ErpRepository:
                 SELECT
                     o.order_id, o.order_number, o.order_date, o.notes,
                     c.company_name, pf.delivery_time, pf.sales_conditions,
-                    od.order_detail_id, od.ordered_quantity,
+                    od.order_detail_id, od.product_id, od.ordered_quantity,
                     od.production_serial, od.item_notes,
                     p.technical_code, p.customer_part_name, p.unit_of_measure,
+                    pt.product_type_code,
                     pd.delivery_commitment AS item_delivery_time,
                     pd.item_notes AS proforma_item_notes
                 FROM sales.orders o
                 INNER JOIN sales.companies c ON c.company_id = o.company_id
-                INNER JOIN sales.order_details od ON od.order_id = o.order_id
+                INNER JOIN sales.order_details od
+                    ON od.order_id = o.order_id AND od.is_cancelled = 0
                 INNER JOIN sales.products p ON p.product_id = od.product_id
+                INNER JOIN lookup.product_types pt ON pt.product_type_id = p.product_type_id
                 LEFT JOIN sales.proformas pf ON pf.proforma_id = o.proforma_id
                 LEFT JOIN sales.proforma_details pd
                     ON pd.proforma_detail_id = od.proforma_detail_id
-                WHERE o.is_active = 1 AND o.order_number IN ({placeholders})
+                WHERE o.is_active = 1
+                  AND o.order_status = N'ارسال به برنامه‌ریزی تولید'
+                  AND o.order_number IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM sales.order_details pending
+                      WHERE pending.order_id = o.order_id
+                        AND pending.is_cancelled = 0
+                        AND pending.production_serial IS NULL
+                  )
                 ORDER BY o.order_date, o.order_id, od.order_detail_id
             """, order_numbers)
             columns = [column[0] for column in cursor.description]
@@ -226,11 +344,13 @@ class ErpRepository:
                 })
                 order["items"].append({
                     "order_detail_id": item["order_detail_id"],
+                    "product_id": item["product_id"],
                     "quantity": item["ordered_quantity"],
                     "serial": item["production_serial"],
                     "technical_code": item["technical_code"],
                     "product_name": item["customer_part_name"],
                     "unit": item["unit_of_measure"],
+                    "product_type_code": item["product_type_code"],
                     "item_notes": item["proforma_item_notes"] or item["item_notes"],
                     "delivery_time": item["item_delivery_time"],
                 })

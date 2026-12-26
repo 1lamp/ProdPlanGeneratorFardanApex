@@ -53,6 +53,39 @@ def resource_path(relative_path):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
+def write_validated_pdf_temp(writer, final_path):
+    """Write and validate a PDF beside its destination without touching the current final file."""
+    directory = os.path.dirname(os.path.abspath(final_path))
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".production-sheet-", suffix=".tmp.pdf", dir=directory
+    )
+    os.close(file_descriptor)
+    try:
+        with open(temporary_path, "wb") as pdf_file:
+            writer.write(pdf_file)
+            pdf_file.flush()
+            os.fsync(pdf_file.fileno())
+
+        if os.path.getsize(temporary_path) <= 0:
+            raise ValueError("فایل PDF موقت خالی است.")
+
+        with open(temporary_path, "rb") as pdf_file:
+            reader = PdfReader(pdf_file, strict=False)
+            if len(reader.pages) < 1:
+                raise ValueError("فایل PDF موقت صفحه‌ای ندارد.")
+
+        return temporary_path
+    except Exception:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                logging.getLogger("ProdPlan.PDF").exception(
+                    "Could not remove temporary PDF: %s", temporary_path
+                )
+        raise
+
+
 # ==============================================================================
 # User-writable application data and logging
 # ==============================================================================
@@ -648,6 +681,7 @@ class Worker(QObject):
                 for order_num, group in filtered_df.groupby(COL_ORDER_NUM.strip()):
                     order_num_str = str(order_num)
                     main_merger = preparation_merger = timing_merger = None
+                    temporary_main_pdf_path = None
                     erp_marked = False
                     self._order_problems = []
                     try:
@@ -660,7 +694,12 @@ class Worker(QObject):
                         main_merger, preparation_merger, timing_merger = PdfWriter(), PdfWriter(), PdfWriter()
                         files_to_delete, original_order_filename = [], None
                         order_metadata = erp_orders.get(order_num_str)
+                        erp_repository = None
                         if order_metadata:
+                            erp_repository = ErpRepository(self.config)
+                            erp_repository.begin_production_sheet_generation(
+                                f"ORD-{order_num_str}", order_metadata
+                            )
                             order_sheet_path = os.path.join(order_folder, f"برگه سفارش({order_num_str}).pdf")
                             try:
                                 create_order_sheet_pdf(order_metadata, order_sheet_path, resource_path("IRAN.ttf"))
@@ -755,8 +794,14 @@ class Worker(QObject):
                         final_main_pdf_path = None
                         if len(main_merger.pages) > 0:
                             final_main_pdf_path = os.path.join(order_folder, merged_pdf_filename(order_metadata, order_num_str))
-                            with open(final_main_pdf_path, "wb") as f: main_merger.write(f)
-                            self._log(f"  ✔ فایل اصلی ادغام شده برای سفارش {order_num_str} ذخیره شد.\n")
+                            try:
+                                temporary_main_pdf_path = write_validated_pdf_temp(
+                                    main_merger, final_main_pdf_path
+                                )
+                                self._log(f"  ✔ فایل اصلی موقت سفارش {order_num_str} ساخته و اعتبارسنجی شد.\n")
+                            except Exception as pdf_error:
+                                final_main_pdf_path = None
+                                self._flag_problem(f"ساخت یا اعتبارسنجی فایل PDF اصلی ناموفق بود: {pdf_error}")
                         else:
                             self._flag_problem("فایل اصلی ساخته نشد")
 
@@ -784,29 +829,57 @@ class Worker(QObject):
                         # written and nothing went wrong on the way. A wrong "prepared" flag would hide the order
                         # from the planning list; a missing one simply leaves it visible there.
                         # Validate the final merged order PDF independently of earlier order problems.
-                        if not final_main_pdf_path:
-                            self._flag_problem("فایل اصلی ساخته نشد")
-                        elif not os.path.isfile(final_main_pdf_path):
-                            self._flag_problem("فایل PDF اصلی سفارش روی دیسک پیدا نشد")
-                        elif os.path.getsize(final_main_pdf_path) <= 0:
-                            self._flag_problem("فایل PDF اصلی سفارش خالی است")
-                        else:
-                            try:
-                                with open(final_main_pdf_path, "rb") as pdf_file:
-                                    reader = PdfReader(pdf_file, strict=False)
-                                    if len(reader.pages) < 1:
-                                        self._flag_problem("فایل PDF اصلی سفارش صفحه‌ای ندارد")
-                            except Exception as pdf_error:
-                                self._flag_problem(f"فایل PDF اصلی سفارش قابل خواندن نیست: {pdf_error}")
+                        if not final_main_pdf_path or not temporary_main_pdf_path:
+                            self._flag_problem("فایل اصلی ساخته یا اعتبارسنجی نشد")
+                        elif not os.path.isfile(temporary_main_pdf_path):
+                            self._flag_problem("فایل PDF موقت سفارش روی دیسک پیدا نشد")
+                        elif os.path.getsize(temporary_main_pdf_path) <= 0:
+                            self._flag_problem("فایل PDF موقت سفارش خالی است")
                         if self._order_problems:
                             self._unmarked_orders.append(order_num_str)
                             reasons = "؛ ".join(dict.fromkeys(self._order_problems))
                             self._log(f"  ✘ وضعیت «برگه تولید آماده» برای سفارش {order_num_str} در ERP ثبت نشد، چون: {reasons}\n")
                         else:
                             try:
-                                ErpRepository(self.config).mark_production_sheet_prepared(f"ORD-{order_num_str}")
-                                erp_marked = True
-                                self._log(f"  ✔ وضعیت برگه تولید سفارش {order_num_str} در ERP ثبت شد.\n")
+                                if erp_repository is None:
+                                    raise RuntimeError("اطلاعات سفارش برای ثبت وضعیت برگه در ERP موجود نیست.")
+                                backup_pdf_path = None
+                                backup_pdf_ready = False
+                                original_pdf_exists = os.path.exists(final_main_pdf_path)
+                                replacement_done = False
+                                try:
+                                    if original_pdf_exists:
+                                        backup_descriptor, backup_pdf_path = tempfile.mkstemp(
+                                            prefix=".production-sheet-backup-", suffix=".pdf",
+                                            dir=order_folder
+                                        )
+                                        os.close(backup_descriptor)
+                                        shutil.copy2(final_main_pdf_path, backup_pdf_path)
+                                        backup_pdf_ready = True
+                                    os.replace(temporary_main_pdf_path, final_main_pdf_path)
+                                    replacement_done = True
+                                    temporary_main_pdf_path = None
+                                    erp_repository.mark_production_sheet_prepared(
+                                        f"ORD-{order_num_str}", order_metadata
+                                    )
+                                    erp_marked = True
+                                except Exception:
+                                    if backup_pdf_ready and backup_pdf_path and os.path.exists(backup_pdf_path):
+                                        os.replace(backup_pdf_path, final_main_pdf_path)
+                                        backup_pdf_path = None
+                                    elif replacement_done and not original_pdf_exists and os.path.exists(final_main_pdf_path):
+                                        os.remove(final_main_pdf_path)
+                                    raise
+                                finally:
+                                    if backup_pdf_path and os.path.exists(backup_pdf_path):
+                                        try:
+                                            os.remove(backup_pdf_path)
+                                        except OSError:
+                                            logging.getLogger("ProdPlan.PDF").exception(
+                                                "Could not remove production-sheet backup: %s",
+                                                backup_pdf_path
+                                            )
+                                self._log(f"  ✔ PDF نهایی جایگزین و وضعیت برگه تولید سفارش {order_num_str} در ERP ثبت شد.\n")
                             except Exception as error:
                                 self._unmarked_orders.append(order_num_str)
                                 self._log(f"  ✘ خطا در ثبت وضعیت برگه تولید سفارش {order_num_str} در ERP: {error}\n")
@@ -845,6 +918,14 @@ class Worker(QObject):
                         except Exception as workbook_error:
                             raise RuntimeError(f"فایل اکسل دیتابیس دیگر در دسترس نیست: {workbook_error}") from error
                     finally:
+                        if temporary_main_pdf_path and os.path.exists(temporary_main_pdf_path):
+                            try:
+                                os.remove(temporary_main_pdf_path)
+                            except OSError:
+                                logging.getLogger("ProdPlan.PDF").exception(
+                                    "Could not remove temporary production PDF: %s",
+                                    temporary_main_pdf_path
+                                )
                         for writer in (main_merger, preparation_merger, timing_merger):
                             if writer is not None:
                                 try:
