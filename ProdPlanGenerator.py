@@ -848,14 +848,14 @@ class Worker(QObject):
                                 if erp_repository is None:
                                     raise RuntimeError("اطلاعات سفارش برای ثبت وضعیت برگه در ERP موجود نیست.")
                                 backup_pdf_path = None
-                                if os.path.exists(final_main_pdf_path):
-                                    backup_descriptor, backup_pdf_path = tempfile.mkstemp(
-                                        prefix=".production-sheet-backup-", suffix=".pdf",
-                                        dir=order_folder
-                                    )
-                                    os.close(backup_descriptor)
-                                    shutil.copy2(final_main_pdf_path, backup_pdf_path)
                                 try:
+                                    if os.path.exists(final_main_pdf_path):
+                                        backup_descriptor, backup_pdf_path = tempfile.mkstemp(
+                                            prefix=".production-sheet-backup-", suffix=".pdf",
+                                            dir=order_folder
+                                        )
+                                        os.close(backup_descriptor)
+                                        shutil.copy2(final_main_pdf_path, backup_pdf_path)
                                     os.replace(temporary_main_pdf_path, final_main_pdf_path)
                                     temporary_main_pdf_path = None
                                     erp_repository.mark_production_sheet_prepared(
