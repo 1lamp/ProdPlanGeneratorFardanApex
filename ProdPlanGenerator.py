@@ -16,6 +16,8 @@ import json
 import time
 import shutil
 import tempfile
+import logging
+from logging.handlers import RotatingFileHandler
 import html as html_lib
 from datetime import datetime
 
@@ -52,31 +54,61 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 # ==============================================================================
+# User-writable application data and logging
+# ==============================================================================
+APP_VENDOR = "FardanApex"
+APP_NAME = "ProdPlan"
+
+def user_data_dir():
+    """Return a persistent, user-writable directory (never PyInstaller's _MEIPASS)."""
+    root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(root, APP_VENDOR, APP_NAME)
+
+def configure_logging():
+    """Write rotating diagnostic logs to the user's local application data folder."""
+    log_dir = os.path.join(user_data_dir(), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    handler = RotatingFileHandler(
+        os.path.join(log_dir, "prodplan.log"),
+        maxBytes=5 * 1024 * 1024,
+        backupCount=4,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(threadName)s | %(name)s | %(message)s"
+    ))
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    if not any(isinstance(item, RotatingFileHandler) for item in root_logger.handlers):
+        root_logger.addHandler(handler)
+
+    def handle_uncaught_exception(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logging.getLogger("ProdPlan").critical(
+            "Unhandled exception", exc_info=(exc_type, exc_value, exc_tb)
+        )
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = handle_uncaught_exception
+    logging.getLogger("ProdPlan").info("===== ProdPlan started =====")
+    return os.path.join(log_dir, "prodplan.log")
+
+# ==============================================================================
 # Configuration Management
 # ==============================================================================
 class ConfigManager:
-    """ Manages loading and saving of application settings from a JSON file. """
-    def __init__(self, config_file='config.json'):
-        self.config_file = resource_path(config_file)
+    """Load defaults from the bundled template and save user settings outside the app bundle."""
+    def __init__(self, config_file="config.json"):
+        self.template_file = resource_path(config_file)
+        self.config_file = os.path.join(user_data_dir(), config_file)
         self.settings = {}
         self.load()
-    
-    def load(self):
-        """ Loads settings from the JSON file. """
-        try:
-            with open(self.config_file, 'r', encoding='utf-8') as f:
-                self.settings = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            self._create_default_config()
-    
-    def save(self):
-        """ Saves the current settings to the JSON file. """
-        with open(self.config_file, 'w', encoding='utf-8') as f:
-            json.dump(self.settings, f, indent=4, ensure_ascii=False)
-    
-    def _create_default_config(self):
-        """ Creates a default configuration file if one doesn't exist. """
-        self.settings = {
+
+    @staticmethod
+    def _defaults():
+        return {
             "database_file_path": "",
             "output_base_path": "",
             "sql_server": "",
@@ -86,9 +118,65 @@ class ConfigManager:
             "create_preparation_excel": True,
             "print_preparation_pdf": True,
             "print_timing_pdf": True,
-            "report_level": "detailed"
+            "report_level": "detailed",
         }
-        self.save()
+
+    def load(self):
+        """Load saved settings, preserving forward-compatible defaults for new keys."""
+        self.settings = self._defaults()
+        try:
+            if os.path.isfile(self.template_file):
+                with open(self.template_file, "r", encoding="utf-8") as file:
+                    self.settings.update(json.load(file))
+        except (OSError, json.JSONDecodeError):
+            logging.getLogger("ProdPlan.Config").exception(
+                "Could not read bundled config template: %s", self.template_file
+            )
+
+        try:
+            with open(self.config_file, "r", encoding="utf-8") as file:
+                saved = json.load(file)
+            if not isinstance(saved, dict):
+                raise ValueError("ساختار فایل تنظیمات باید یک شیء JSON باشد.")
+            self.settings.update(saved)
+        except FileNotFoundError:
+            self.save()
+        except (json.JSONDecodeError, ValueError):
+            logging.getLogger("ProdPlan.Config").exception(
+                "Config file is invalid; keeping a timestamped backup: %s", self.config_file
+            )
+            try:
+                backup = self.config_file + ".corrupt-" + time.strftime("%Y%m%d-%H%M%S")
+                os.replace(self.config_file, backup)
+            except OSError:
+                logging.getLogger("ProdPlan.Config").exception("Could not back up invalid config.")
+            self.save()
+        except OSError:
+            logging.getLogger("ProdPlan.Config").exception("Could not load config file.")
+
+    def save(self):
+        """Atomically save settings so an interrupted write cannot leave broken JSON."""
+        directory = os.path.dirname(self.config_file)
+        os.makedirs(directory, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=directory, delete=False, suffix=".tmp"
+            ) as file:
+                json.dump(self.settings, file, indent=4, ensure_ascii=False)
+                file.write("\\n")
+                temp_path = file.name
+            os.replace(temp_path, self.config_file)
+        except Exception:
+            logging.getLogger("ProdPlan.Config").exception(
+                "Could not save config file: %s", self.config_file
+            )
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            raise
 
 CONFIG = ConfigManager()
 
@@ -808,6 +896,7 @@ class Worker(QObject):
                 f"فایل یا مسیر مورد نظر یافت نشد:\n{e.filename}\n\n"
                    "لطفا از صحت مسیرها در بخش تنظیمات اطمینان حاصل کنید."
                 )
+            logging.getLogger("ProdPlan.Worker").exception("Required file or path was not found")
             self.error_signal.emit(
                 "خطای فایل", msg
             )
@@ -815,6 +904,7 @@ class Worker(QObject):
                 f"خطا در یافتن فایل: {e}\n"
             )
         except Exception as e:
+            logging.getLogger("ProdPlan.Worker").exception("Unhandled order-processing error")
             self.error_signal.emit(
                 "خطای کلی", f"یک خطای ناشناخته در برنامه رخ داد:\n{e}"
             )
@@ -2667,8 +2757,10 @@ class ProdPlanApp(QWidget):
 # ==============================================================================
 def main():
     """ Main function to run the application. """
+    log_path = configure_logging()
+    logging.getLogger("ProdPlan").info("Diagnostic log file: %s", log_path)
     app = QApplication(sys.argv)
-    
+
     font_path = resource_path("IRAN.ttf")
     font_id = QFontDatabase.addApplicationFont(font_path)
     if font_id != -1:
