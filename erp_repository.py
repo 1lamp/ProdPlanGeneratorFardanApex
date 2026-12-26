@@ -78,7 +78,8 @@ class ErpRepository:
                    pf.delivery_time, pf.sales_conditions,
                    od.order_detail_id, od.product_id, od.ordered_quantity, od.production_serial,
                    COALESCE(NULLIF(pd.item_notes, N''), od.item_notes) AS item_notes,
-                   pd.delivery_commitment, p.technical_code, p.customer_part_name, p.unit_of_measure
+                   pd.delivery_commitment, p.technical_code, p.customer_part_name,
+                   p.unit_of_measure, pt.product_type_code
             FROM sales.orders o WITH (UPDLOCK, HOLDLOCK)
             INNER JOIN sales.companies c WITH (UPDLOCK, HOLDLOCK)
                 ON c.company_id = o.company_id
@@ -90,6 +91,8 @@ class ErpRepository:
                 ON pd.proforma_detail_id = od.proforma_detail_id
             LEFT JOIN sales.products p WITH (UPDLOCK, HOLDLOCK)
                 ON p.product_id = od.product_id
+            LEFT JOIN lookup.product_types pt WITH (UPDLOCK, HOLDLOCK)
+                ON pt.product_type_id = p.product_type_id
             WHERE o.order_number = ? AND o.is_active = 1
             ORDER BY od.order_detail_id
         """, (order_number,))
@@ -134,6 +137,7 @@ class ErpRepository:
                 or not cls._same_text(row[13], item.get("technical_code"))
                 or not cls._same_text(row[14], item.get("product_name"))
                 or not cls._same_text(row[15], item.get("unit"))
+                or not cls._same_text(row[16], item.get("product_type_code"))
             ):
                 raise RuntimeError(
                     f"اطلاعات قلم سفارش {order_number} هنگام تولید برگه تغییر کرده است."
@@ -300,6 +304,7 @@ class ErpRepository:
                     od.order_detail_id, od.product_id, od.ordered_quantity,
                     od.production_serial, od.item_notes,
                     p.technical_code, p.customer_part_name, p.unit_of_measure,
+                    pt.product_type_code,
                     pd.delivery_commitment AS item_delivery_time,
                     pd.item_notes AS proforma_item_notes
                 FROM sales.orders o
@@ -307,6 +312,7 @@ class ErpRepository:
                 INNER JOIN sales.order_details od
                     ON od.order_id = o.order_id AND od.is_cancelled = 0
                 INNER JOIN sales.products p ON p.product_id = od.product_id
+                INNER JOIN lookup.product_types pt ON pt.product_type_id = p.product_type_id
                 LEFT JOIN sales.proformas pf ON pf.proforma_id = o.proforma_id
                 LEFT JOIN sales.proforma_details pd
                     ON pd.proforma_detail_id = od.proforma_detail_id
@@ -344,6 +350,7 @@ class ErpRepository:
                     "technical_code": item["technical_code"],
                     "product_name": item["customer_part_name"],
                     "unit": item["unit_of_measure"],
+                    "product_type_code": item["product_type_code"],
                     "item_notes": item["proforma_item_notes"] or item["item_notes"],
                     "delivery_time": item["item_delivery_time"],
                 })
