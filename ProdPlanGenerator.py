@@ -848,25 +848,30 @@ class Worker(QObject):
                                 if erp_repository is None:
                                     raise RuntimeError("اطلاعات سفارش برای ثبت وضعیت برگه در ERP موجود نیست.")
                                 backup_pdf_path = None
+                                backup_pdf_ready = False
+                                original_pdf_exists = os.path.exists(final_main_pdf_path)
+                                replacement_done = False
                                 try:
-                                    if os.path.exists(final_main_pdf_path):
+                                    if original_pdf_exists:
                                         backup_descriptor, backup_pdf_path = tempfile.mkstemp(
                                             prefix=".production-sheet-backup-", suffix=".pdf",
                                             dir=order_folder
                                         )
                                         os.close(backup_descriptor)
                                         shutil.copy2(final_main_pdf_path, backup_pdf_path)
+                                        backup_pdf_ready = True
                                     os.replace(temporary_main_pdf_path, final_main_pdf_path)
+                                    replacement_done = True
                                     temporary_main_pdf_path = None
                                     erp_repository.mark_production_sheet_prepared(
                                         f"ORD-{order_num_str}", expected_order_detail_ids
                                     )
                                     erp_marked = True
                                 except Exception:
-                                    if backup_pdf_path and os.path.exists(backup_pdf_path):
+                                    if backup_pdf_ready and backup_pdf_path and os.path.exists(backup_pdf_path):
                                         os.replace(backup_pdf_path, final_main_pdf_path)
                                         backup_pdf_path = None
-                                    elif os.path.exists(final_main_pdf_path):
+                                    elif replacement_done and not original_pdf_exists and os.path.exists(final_main_pdf_path):
                                         os.remove(final_main_pdf_path)
                                     raise
                                 finally:
