@@ -80,12 +80,16 @@ class ErpRepository:
                    COALESCE(NULLIF(pd.item_notes, N''), od.item_notes) AS item_notes,
                    pd.delivery_commitment, p.technical_code, p.customer_part_name, p.unit_of_measure
             FROM sales.orders o WITH (UPDLOCK, HOLDLOCK)
-            INNER JOIN sales.companies c ON c.company_id = o.company_id
-            LEFT JOIN sales.proformas pf ON pf.proforma_id = o.proforma_id
+            INNER JOIN sales.companies c WITH (UPDLOCK, HOLDLOCK)
+                ON c.company_id = o.company_id
+            LEFT JOIN sales.proformas pf WITH (UPDLOCK, HOLDLOCK)
+                ON pf.proforma_id = o.proforma_id
             LEFT JOIN sales.order_details od WITH (UPDLOCK, HOLDLOCK)
                 ON od.order_id = o.order_id AND od.is_cancelled = 0
-            LEFT JOIN sales.proforma_details pd ON pd.proforma_detail_id = od.proforma_detail_id
-            LEFT JOIN sales.products p ON p.product_id = od.product_id
+            LEFT JOIN sales.proforma_details pd WITH (UPDLOCK, HOLDLOCK)
+                ON pd.proforma_detail_id = od.proforma_detail_id
+            LEFT JOIN sales.products p WITH (UPDLOCK, HOLDLOCK)
+                ON p.product_id = od.product_id
             WHERE o.order_number = ? AND o.is_active = 1
             ORDER BY od.order_detail_id
         """, (order_number,))
