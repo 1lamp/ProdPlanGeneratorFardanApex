@@ -164,7 +164,7 @@ class ConfigManager:
                 "w", encoding="utf-8", dir=directory, delete=False, suffix=".tmp"
             ) as file:
                 json.dump(self.settings, file, indent=4, ensure_ascii=False)
-                file.write("\\n")
+                file.write("\n")
                 temp_path = file.name
             os.replace(temp_path, self.config_file)
         except Exception:
@@ -178,6 +178,7 @@ class ConfigManager:
                     pass
             raise
 
+LOG_FILE_PATH = configure_logging()
 CONFIG = ConfigManager()
 
 # ==============================================================================
@@ -2757,8 +2758,7 @@ class ProdPlanApp(QWidget):
 # ==============================================================================
 def main():
     """ Main function to run the application. """
-    log_path = configure_logging()
-    logging.getLogger("ProdPlan").info("Diagnostic log file: %s", log_path)
+    logging.getLogger("ProdPlan").info("Diagnostic log file: %s", LOG_FILE_PATH)
     app = QApplication(sys.argv)
 
     font_path = resource_path("IRAN.ttf")
