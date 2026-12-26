@@ -83,6 +83,33 @@ class ErpRepository:
                 )
             connection.commit()
 
+    def list_prepared_orders(self, days=30):
+        """List active orders whose production sheets were prepared within the last N days."""
+        days = max(1, int(days))
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            cursor.execute("""
+                SELECT
+                    o.order_number,
+                    o.production_sheet_prepared_at AS prepared_at,
+                    c.company_name,
+                    COUNT(od.order_detail_id) AS item_count
+                FROM sales.orders o
+                INNER JOIN sales.companies c ON c.company_id = o.company_id
+                LEFT JOIN sales.order_details od ON od.order_id = o.order_id
+                WHERE o.is_active = 1
+                  AND o.production_sheet_prepared = 1
+                  AND o.production_sheet_prepared_at >= DATEADD(
+                      DAY, -?, SYSUTCDATETIME()
+                  )
+                GROUP BY
+                    o.order_id, o.order_number,
+                    o.production_sheet_prepared_at, c.company_name
+                ORDER BY o.production_sheet_prepared_at DESC, o.order_id DESC
+            """, (days,))
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
     @staticmethod
     def _has_serial_timestamp(cursor):
         cursor.execute("""
