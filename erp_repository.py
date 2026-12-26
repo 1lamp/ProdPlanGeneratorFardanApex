@@ -66,16 +66,71 @@ class ErpRepository:
         with self._connect(password_override=password_override) as connection:
             connection.cursor().execute("SELECT 1").fetchone()
 
-    def mark_production_sheet_prepared(self, order_number):
-        """Record the latest successful production-sheet generation for one order."""
+    @staticmethod
+    def _validate_order_for_sheet(cursor, order_number, expected_order_detail_ids):
+        """Lock and validate the active order lines before changing sheet status."""
+        cursor.execute("""
+            SELECT o.order_id, o.order_status, od.order_detail_id, od.production_serial
+            FROM sales.orders o WITH (UPDLOCK, HOLDLOCK)
+            LEFT JOIN sales.order_details od WITH (UPDLOCK, HOLDLOCK)
+                ON od.order_id = o.order_id AND od.is_cancelled = 0
+            WHERE o.order_number = ? AND o.is_active = 1
+            ORDER BY od.order_detail_id
+        """, (order_number,))
+        rows = cursor.fetchall()
+        if not rows:
+            raise RuntimeError(f"سفارش فعال {order_number} در ERP پیدا نشد.")
+        if any(row[1] != "ارسال به برنامه‌ریزی تولید" for row in rows):
+            raise RuntimeError(f"وضعیت سفارش {order_number} اجازه تولید برگه را نمی‌دهد.")
+
+        active_rows = [row for row in rows if row[2] is not None]
+        if not active_rows or any(row[3] is None for row in active_rows):
+            raise RuntimeError(f"تمام اقلام فعال سفارش {order_number} باید سریال تولید داشته باشند.")
+
+        actual_ids = [int(row[2]) for row in active_rows]
+        expected_ids = sorted(int(item_id) for item_id in expected_order_detail_ids)
+        if len(expected_ids) != len(set(expected_ids)) or actual_ids != expected_ids:
+            raise RuntimeError(
+                f"اقلام سفارش {order_number} هنگام تولید برگه تغییر کرده‌اند؛ پردازش را دوباره اجرا کنید."
+            )
+        return int(rows[0][0])
+
+    def begin_production_sheet_generation(self, order_number, expected_order_detail_ids):
+        """Invalidate the previous sheet before rebuilding it, preserving its last-success timestamp."""
+        if not expected_order_detail_ids:
+            raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
         with self._connect() as connection:
             cursor = connection.cursor()
+            order_id = self._validate_order_for_sheet(
+                cursor, order_number, expected_order_detail_ids
+            )
+            cursor.execute("""
+                UPDATE sales.orders
+                SET production_sheet_prepared = 0
+                WHERE order_id = ? AND is_active = 1
+            """, (order_id,))
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise RuntimeError(
+                    f"شروع بازتولید برگه سفارش {order_number} در ERP ثبت نشد."
+                )
+            connection.commit()
+
+    def mark_production_sheet_prepared(self, order_number, expected_order_detail_ids):
+        """Record success only if the active engineering-approved order lines are unchanged."""
+        if not expected_order_detail_ids:
+            raise RuntimeError(f"سفارش {order_number} فاقد اقلام فعال است.")
+        with self._connect() as connection:
+            cursor = connection.cursor()
+            order_id = self._validate_order_for_sheet(
+                cursor, order_number, expected_order_detail_ids
+            )
             cursor.execute("""
                 UPDATE sales.orders
                 SET production_sheet_prepared = 1,
                     production_sheet_prepared_at = SYSUTCDATETIME()
-                WHERE order_number = ? AND is_active = 1
-            """, (order_number,))
+                WHERE order_id = ? AND is_active = 1
+            """, (order_id,))
             if cursor.rowcount != 1:
                 connection.rollback()
                 raise RuntimeError(
@@ -147,9 +202,11 @@ class ErpRepository:
                     {serial_date_expression} AS serial_approved_at
                 FROM sales.orders o
                 INNER JOIN sales.companies c ON c.company_id = o.company_id
-                INNER JOIN sales.order_details od ON od.order_id = o.order_id
+                INNER JOIN sales.order_details od
+                    ON od.order_id = o.order_id AND od.is_cancelled = 0
                 WHERE o.is_active = 1
-                  AND o.production_sheet_prepared = 0
+                  AND o.order_status = N'ارسال به برنامه‌ریزی تولید'
+                  AND ISNULL(o.production_sheet_prepared, 0) = 0
                 GROUP BY o.order_id, o.order_number, o.order_date, c.company_name
                 HAVING COUNT(od.order_detail_id) > 0
                    AND COUNT(od.production_serial) = COUNT(od.order_detail_id)
@@ -202,12 +259,22 @@ class ErpRepository:
                     pd.item_notes AS proforma_item_notes
                 FROM sales.orders o
                 INNER JOIN sales.companies c ON c.company_id = o.company_id
-                INNER JOIN sales.order_details od ON od.order_id = o.order_id
+                INNER JOIN sales.order_details od
+                    ON od.order_id = o.order_id AND od.is_cancelled = 0
                 INNER JOIN sales.products p ON p.product_id = od.product_id
                 LEFT JOIN sales.proformas pf ON pf.proforma_id = o.proforma_id
                 LEFT JOIN sales.proforma_details pd
                     ON pd.proforma_detail_id = od.proforma_detail_id
-                WHERE o.is_active = 1 AND o.order_number IN ({placeholders})
+                WHERE o.is_active = 1
+                  AND o.order_status = N'ارسال به برنامه‌ریزی تولید'
+                  AND o.order_number IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM sales.order_details pending
+                      WHERE pending.order_id = o.order_id
+                        AND pending.is_cancelled = 0
+                        AND pending.production_serial IS NULL
+                  )
                 ORDER BY o.order_date, o.order_id, od.order_detail_id
             """, order_numbers)
             columns = [column[0] for column in cursor.description]
